@@ -10,7 +10,7 @@ This is a summary, not legal advice. Read each licence before distributing.
 | pluginval 1.0.4 | Validation in CI only, not distributed | GPLv3 |
 | Inter | Interface font | SIL Open Font License 1.1, see `assets/Inter-LICENSE.txt` |
 
-## What to decide before release
+## Distribution
 
 - **Closed source:** you need a commercial JUCE licence, and for this SDK version, Steinberg's proprietary VST3 licence.
 - **Open source:** release under AGPLv3.

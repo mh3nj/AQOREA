@@ -13,8 +13,10 @@ Measured on 26 December 2026 on Linux x86_64 (Ubuntu 24.04, GCC 13), 2 cores of 
 | Steinberg VST3 validator (SDK 3.8.1) | 47 passed, 0 failed |
 | pluginval 1.0.4, strictness 10 | Passed |
 | Clean configure and build, JUCE fetched by commit hash | Passed |
-| GitHub Actions workflows | Checked with actionlint. Not run. |
-| Windows and macOS | Not built |
+| GitHub Actions release build, Linux x86_64 | Build, engine tests, plugin tests and pluginval passed |
+| GitHub Actions release build, macOS universal | Build, engine tests, plugin tests and pluginval passed |
+| GitHub Actions release build, Windows x64 | Build, engine tests and plugin tests passed; pluginval could not start because `unzip` is unavailable on the runner |
+| AddressSanitizer and UndefinedBehaviorSanitizer | Passed on Linux |
 | DAW hosts | Not tested |
 
 The engine sanitizer warning is a left shift of a negative value at juce_FlacAudioFormat.cpp line 339.
@@ -79,15 +81,13 @@ A 10-minute stereo file at 48 kHz with 1190 kicks analyses in 2.5 seconds, with 
 ## Not tested
 
 - Loading in any DAW, including project reload, drag-out and MIDI routing
-- Windows and macOS builds and behaviour
-- The CI and release workflows on GitHub
+- Windows pluginval after the workflow's Windows archive-extraction fix
 - Real recordings
 - Screen readers
 - An independent code review. The changes were reviewed only by their author.
 
-## Before release
+## Follow-up testing
 
-1. Run the CI workflow and fix anything Windows or macOS reports.
-2. Open a project saved with 1.0.0 in your DAW and compare its regions.
-3. Check capture, file drop, drag-out, MIDI, keyboard shortcuts and reload in the DAWs you support.
-4. Run Extract on real recordings and note misses.
+- Open a project saved with 1.0.0 in a DAW and compare its regions.
+- Check capture, file drop, drag-out, MIDI, keyboard shortcuts and reload in supported DAWs.
+- Run Extract on real recordings and record misses.
