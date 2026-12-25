@@ -4,7 +4,18 @@
 
 A one-shot is `Y[n,c] = X[n+s,c]` for a start sample `s`. The code is a range copy.
 
-Sources of 24 bits or less are held exactly in 32-bit float. 32-bit integer sources also keep an integer copy, so they can be written back without loss. Export uses the source bit depth by default. Choosing a lower depth rounds the samples and applies no dither.
+Sources of 24 bits or less are held exactly in 32-bit float. 32-bit integer sources also keep an integer copy, so they can be written back without loss. Export uses the source bit depth by default, including unsigned 8-bit WAV for 8-bit sources. Choosing a lower depth rounds the samples and applies no dither.
+
+## Terms
+
+| Term | Meaning | AQOREA |
+|---|---|---|
+| Slicing | Cutting a file at markers | Yes, with Cut at next |
+| One-shot extraction | Copying a sound with its attack and tail | Yes |
+| Transient detection | Finding sharp changes in level or spectrum | Yes |
+| Musical event detection | Finding note onsets | Basic |
+| Texture segmentation | Splitting continuous material at quiet gaps | Yes |
+| Stem or source separation | Pulling apart sounds that play together | No |
 
 ## Detection
 
@@ -22,12 +33,33 @@ Sources of 24 bits or less are held exactly in 32-bit float. 32-bit integer sour
 | Transient | 1024 | 40 ms | Sharp attacks |
 | Musical | 2048 | 90 ms | Note onsets |
 | Texture | 4096 | 250 ms | Audible segments separated by quiet, plus strong changes |
+| Auto | 1024 | 40 ms, 18 ms for a different band | See below |
 
 If Transient or Musical mode finds no peak, audible segments are used instead. Those results get low confidence.
 
+### Auto
+
+Auto adds to the steps above:
+
+- Level rise is also measured in five bands. A rise of about 10 dB in one of the four above 150 Hz, together with real spectral change, counts as an event. This finds a quiet hat over a loud pad.
+- A second event 18 to 120 ms after another is accepted when it rises in a band (2.5 kHz or higher) that the first one left alone. This finds a hat just after a kick.
+- An event seen only in the upper bands has its attack located on a high-passed copy. The copy is used for timing only.
+- The lowest band (under 150 Hz) cannot start an event, because it holds few bins and fluctuates on noise.
+- If the adaptive threshold stays high for most of the file, the spectrum is changing all the time. The file is then analysed as Texture.
+
+The Transient, Musical and Texture modes behave as in 1.0.0.
+
 ## Tails
 
-A region ends when its level stays below a gate for 80 ms. The gate is 60 dB under the file peak, raised if needed to stay above the noise floor. 20 ms of padding follows. A region never runs into the next one. If the sound is still audible at that point, it is marked as overlapping. Turning **Trim silence** off keeps everything up to the next region.
+A region ends when its level stays below a gate for 80 ms. The gate is 60 dB under the file peak, raised if needed to stay above the noise floor. 20 ms of padding follows.
+
+If the sound is still audible when the next event starts, the tail policy applies.
+
+**Cut at next** ends the region at the next event.
+
+**Full tails** continues it. The decay rate is fitted to the stretch between the attack and the next event, and the region ends at the earliest of: the recording going quiet; 1.25 times the predicted decay time plus 150 ms; **Longest tail** after the attack. When no steady decay can be measured (a sustained or wavering sound, or a next event too close), only the first and last limits apply. The errors are meant to fall on the long side. A full tail is never shorter than the cut version.
+
+The samples in the overlap belong to both regions and are copied unchanged into both.
 
 ## Confidence
 

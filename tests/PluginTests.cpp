@@ -132,6 +132,7 @@ int main (int argc, char** argv)
             juce::Thread::sleep (20);
         }
         p.stopCapture();
+        CHECK (pumpUntil ([&] { return ! p.session.savingCapture; }), "capture saved");
         auto a = p.session.source;
         CHECK (a != nullptr && a->length() == 48000 && a->channels() == 2, "capture length");
         if (a != nullptr && a->length() == 48000)
@@ -221,6 +222,7 @@ int main (int argc, char** argv)
         CHECK (pumpUntil ([&] { return ! s.exporting; }), "export twice");
         CHECK (out.findChildFiles (juce::File::findFiles, false, "*.wav").size() == 2 * (int) s.regions.size(), "overwrote files");
         s.exportOriginal (dir.getChildFile ("original"));
+        CHECK (pumpUntil ([&] { return ! s.exporting; }), "original saved");
         CHECK (dir.getChildFile ("original").getChildFile ("demo loop.wav").hasIdenticalContentTo (srcFile), "original copy differs");
 
         s.advanced = true;
@@ -311,11 +313,14 @@ int main (int argc, char** argv)
         std::thread t ([&] { p.getStateInformation (off); p.setStateInformation (off.getData(), (int) off.getSize()); });
         t.join(); // the message thread is blocked here, so this must not wait for it
         CHECK (off.getSize() > 0, "off-thread state");
+        juce::MessageManager::getInstance()->runDispatchLoopUntil (100); // let the queued restore run first
+        CHECK (pumpUntil ([&] { return ! p.session.loading; }), "queued restore");
 
         p.startCapture();
         juce::AudioBuffer<float> in (2, 4800); in.clear(); in.setSample (0, 10, std::numeric_limits<float>::quiet_NaN());
         run (p, in, 480);
         p.stopCapture();
+        CHECK (pumpUntil ([&] { return ! p.session.savingCapture; }), "NaN capture saved");
         juce::String e;
         CHECK (p.session.statusIsError && decodeFile (p.session.sourceFile, e) != nullptr, "capture with NaN must reload");
         p.session.sourceFile.deleteFile();
@@ -325,6 +330,226 @@ int main (int argc, char** argv)
         writeWavFile (low, tiny, WavFormat::Int16, 0, 400, e);
         CHECK (decodeFile (low, e) == nullptr, "40 Hz accepted");
         analyze (tiny, Settings{}); // must not crash
+    }
+    writeWavFile (srcFile, *demo (48000), WavFormat::Int24, 0, demo (48000)->length(), *std::make_unique<juce::String>());
+    { // Capture never loses input without saying so.
+        Processor p;
+        p.setRateAndBufferSizeDetails (48000, 512);
+        p.prepareToPlay (48000, 512);
+        juce::AudioBuffer<float> in (2, 512); in.clear(); in.setSample (0, 0, 0.5f);
+        p.startCapture();
+        p.processBlock (in, *std::make_unique<juce::MidiBuffer>());
+        p.recorder.lockForTest().lock(); // the audio thread finds the lock taken
+        std::thread t ([&] { juce::MidiBuffer m; p.processBlock (in, m); });
+        t.join();
+        p.recorder.lockForTest().unlock();
+        CHECK (p.recorder.lostSamples() == 512 && p.recorder.overflowed(), "lock contention not reported");
+        p.stopCapture();
+        CHECK (pumpUntil ([&] { return ! p.session.savingCapture; }), "save");
+        CHECK (p.session.statusIsError && p.session.status.contains ("gaps"), "gap not shown");
+        CHECK (p.session.source != nullptr && p.session.source->length() == 512, "kept part");
+        p.session.sourceFile.deleteFile();
+
+        p.startCapture(); // more than the ring holds in one block
+        juce::AudioBuffer<float> huge (2, 48000 * 5); huge.clear();
+        juce::MidiBuffer m;
+        p.processBlock (huge, m);
+        CHECK (p.recorder.lostSamples() == huge.getNumSamples(), "overflow not counted");
+        p.processBlock (in, m);
+        p.stopCapture();
+        CHECK (pumpUntil ([&] { return ! p.session.savingCapture; }), "save 2");
+        CHECK (p.session.status.contains ("gaps"), "overflow not shown");
+        p.session.sourceFile.deleteFile();
+
+        p.startCapture(); // a sample rate change ends the take before the new rate arrives
+        p.processBlock (in, m);
+        p.prepareToPlay (96000, 512);
+        CHECK (pumpUntil ([&] { return ! p.recorder.isRecording() && ! p.session.savingCapture; }), "rate change");
+        CHECK (p.session.source != nullptr && p.session.source->sampleRate == 48000 && p.session.source->length() == 512, "mixed rates");
+        p.session.sourceFile.deleteFile();
+
+        for (int i = 0; i < 20; ++i) // start and stop while the audio thread runs
+        {
+            std::atomic<bool> go { true };
+            std::thread audio ([&] { juce::AudioBuffer<float> b (2, 64); b.clear(); while (go) p.recorder.push (b, 2); });
+            p.recorder.start (2, 48000);
+            juce::Thread::sleep (1);
+            const auto got = p.recorder.stop();
+            go = false; audio.join();
+            CHECK (got == nullptr || (got->ch.size() == 2 && got->ch[0].size() == got->ch[1].size()), "race");
+        }
+    }
+    { // Closing the plugin while a take is being saved, or while still recording, keeps it.
+        const auto captures = Session::dataFolder().getChildFile ("Captures");
+        const auto before = captures.findChildFiles (juce::File::findFiles, false, "*.wav");
+        for (bool stopFirst : { true, false })
+        {
+            Processor p;
+            p.prepareToPlay (48000, 512);
+            juce::AudioBuffer<float> in (2, 4800); in.clear(); juce::MidiBuffer m;
+            p.startCapture();
+            p.processBlock (in, m);
+            if (stopFirst) p.stopCapture();
+        }
+        auto after = captures.findChildFiles (juce::File::findFiles, false, "*.wav");
+        CHECK (after.size() == before.size() + 2, "take lost on close");
+        for (auto& f : after) if (! before.contains (f)) f.deleteFile();
+    }
+    { // A mono track hears both sides of a stereo source.
+        Processor p;
+        juce::AudioProcessor::BusesLayout mono;
+        mono.inputBuses.add (juce::AudioChannelSet::mono()); mono.outputBuses.add (juce::AudioChannelSet::mono());
+        CHECK (p.setBusesLayout (mono), "mono layout");
+        p.prepareToPlay (48000, 64);
+        auto a = std::make_shared<Audio>(); a->sampleRate = 48000;
+        a->ch = { std::vector<float> (64, 0.25f), std::vector<float> (64, 0.75f) };
+        p.session.adoptAudio (a, {});
+        p.session.playSource();
+        juce::AudioBuffer<float> io (1, 64); io.clear(); juce::MidiBuffer m;
+        p.processBlock (io, m);
+        CHECK (io.getSample (0, 10) == 0.5f, "mono downmix");
+    }
+    { // Tail policy: overlaps export correctly, hand-set ends stay, policy is saved.
+        Processor p;
+        p.prepareToPlay (48000, 512);
+        auto& s = p.session;
+        fx::Builder b (8.0); b.note (0.2, 6.0, 220, 1.0); b.kick (1.0); b.kick (2.0);
+        for (auto& c : b.a.ch) for (auto& v : c) v = (float) quantize (v, 8388608.0) / 8388608.0f;
+        b.a.kind = SampleKind::Int24;
+        s.adoptAudio (std::make_shared<Audio> (b.a), {});
+        CHECK (s.settings.mode == Mode::Auto && s.settings.tail == TailPolicy::Full, "new instance defaults");
+        s.extract();
+        CHECK (pumpUntil ([&] { return ! s.analyzing; }), "extract tails");
+        CHECK (s.regions.size() == 3 && s.regions[0].end > s.regions[1].start, "no overlap");
+        if (s.regions.size() == 3)
+        {
+            const auto out = dir.getChildFile ("overlap");
+            s.exportRegions (out, false);
+            CHECK (pumpUntil ([&] { return ! s.exporting; }), "export overlap");
+            for (auto& r : s.regions)
+            {
+                juce::String e;
+                auto back = decodeFile (out.getChildFile (juce::String (r.name) + ".wav"), e);
+                CHECK (back != nullptr && back->ch == slice (*s.source, r.start, r.end).ch, "overlapping export differs");
+            }
+            const auto drag = s.writeDragFiles ({ s.regions[0].id, s.regions[1].id });
+            CHECK (drag.size() == 2, "drag overlap");
+            for (auto& f : drag) juce::File (f).deleteFile();
+
+            s.select (s.regions[1].id);
+            s.nudgeSelected (false, 5.0); // a hand-set end
+            const Index handEnd = s.regions[1].end, fullEnd = s.regions[0].end;
+            s.setTailPolicy (TailPolicy::NextEvent);
+            CHECK (s.regions[0].end <= s.regions[1].start && s.regions[1].end == handEnd, "cut policy");
+            s.undo(); CHECK (s.regions[0].end == fullEnd, "undo policy");
+            s.redo();
+            juce::MemoryBlock state; p.getStateInformation (state);
+            Processor q; q.prepareToPlay (48000, 512);
+            q.setStateInformation (state.getData(), (int) state.getSize());
+            CHECK (q.session.settings.tail == TailPolicy::NextEvent && q.session.settings.mode == Mode::Auto, "policy not saved");
+
+            // Re-extracting with a renamed long one-shot keeps the hits under its tail.
+            s.setTailPolicy (TailPolicy::Full);
+            s.beginEdit(); s.find (s.regions[0].id)->name = "Pad"; s.commit();
+            s.extract();
+            CHECK (pumpUntil ([&] { return ! s.analyzing; }), "re-extract overlap");
+            CHECK (s.regions.size() == 3, "events under a tail were dropped");
+
+            // A marker inside two overlapping regions splits the later one.
+            const auto count = s.regions.size();
+            s.addMarker (s.regions[1].start + 4800);
+            CHECK (s.regions.size() == count + 1 && s.regions[2].start == s.regions[1].end, "marker in overlap");
+        }
+    }
+    { // Projects saved by 1.0.0 keep their mode and their cut tails.
+        juce::ValueTree old ("AQOREA");
+        old.setProperty ("version", 1, nullptr);
+        old.setProperty ("source", srcFile.getFullPathName(), nullptr);
+        old.setProperty ("length", demo (48000)->length(), nullptr);
+        old.setProperty ("rate", 48000.0, nullptr);
+        old.setProperty ("mode", 1, nullptr);
+        juce::ValueTree c ("R");
+        c.setProperty ("s", 100, nullptr); c.setProperty ("e", 5000, nullptr); c.setProperty ("o", 120, nullptr);
+        c.setProperty ("b", 4000, nullptr); c.setProperty ("n", "Old", nullptr); c.setProperty ("k", 36, nullptr);
+        c.setProperty ("vl", 1, nullptr); c.setProperty ("vh", 127, nullptr);
+        old.appendChild (c, nullptr);
+        Processor p; p.prepareToPlay (48000, 512);
+        p.session.restore (old);
+        CHECK (pumpUntil ([&] { return p.session.source != nullptr; }), "old project");
+        CHECK (p.session.settings.mode == Mode::Musical && p.session.settings.tail == TailPolicy::NextEvent, "old settings");
+        CHECK (p.session.regions.size() == 1 && p.session.regions[0].end == 5000 && p.session.regions[0].midiNote == 36, "old regions");
+    }
+    { // A moved source can be located again, and only with the same audio.
+        Processor p; p.prepareToPlay (48000, 512);
+        auto& s = p.session;
+        s.loadFile (srcFile);
+        CHECK (pumpUntil ([&] { return ! s.loading; }), "load");
+        s.addRegion (1000, 5000);
+        auto state = s.save();
+        const auto moved = dir.getChildFile ("moved.wav");
+        srcFile.copyFileTo (moved);
+
+        for (const char* path : { "C:\\Samples\\loop.wav", "/no/such/folder/loop.wav" })
+        {
+            state.setProperty ("source", path, nullptr);
+            Processor q; q.prepareToPlay (48000, 512);
+            q.session.restore (state);
+            CHECK (pumpUntil ([&] { return ! q.session.loading; }), "missing");
+            CHECK (q.session.sourceMissing && q.session.regions.size() == 1 && q.session.missingSourceName() == "loop.wav", "missing source lost work");
+            // Editing with the source missing must not crash, and a failed Import keeps Locate.
+            q.session.splitAt (q.session.regions[0].id, 2000);
+            CHECK (q.session.addRegion (6000, 7000) == 0 && q.session.regions.size() == 1, "edit without source");
+            q.session.loadFile (dir.getChildFile ("not there.wav"));
+            CHECK (pumpUntil ([&] { return ! q.session.loading; }), "bad import");
+            CHECK (q.session.sourceMissing && q.session.regions.size() == 1, "locate lost after bad import");
+            CHECK (q.session.save()["source"].toString().replaceCharacter ('\\', '/') == juce::String (path).replaceCharacter ('\\', '/'), "path not preserved");
+
+            auto other = demo (48000); other->ch[0][200] += 0.25f;
+            juce::String e;
+            writeWavFile (dir.getChildFile ("other.wav"), *other, WavFormat::Int24, 0, other->length(), e);
+            q.session.relink (dir.getChildFile ("other.wav"));
+            CHECK (pumpUntil ([&] { return ! q.session.loading; }), "relink wrong");
+            CHECK (q.session.source == nullptr && q.session.statusIsError && q.session.regions.size() == 1, "wrong audio accepted");
+            q.session.relink (moved);
+            CHECK (pumpUntil ([&] { return ! q.session.loading; }), "relink");
+            CHECK (q.session.source != nullptr && ! q.session.sourceMissing && q.session.sourceFile == moved && q.session.regions.size() == 1, "relink failed");
+        }
+        const auto project = dir.getChildFile ("My Project");
+        s.copySourceTo (project);
+        CHECK (pumpUntil ([&] { return ! s.exporting; }), "copy source");
+        CHECK (s.sourceFile == project.getChildFile ("demo loop.wav") && s.sourceFile.hasIdenticalContentTo (srcFile), "source copy");
+        CHECK (s.save()["source"].toString() == s.sourceFile.getFullPathName() && s.regions.size() == 1, "project not repointed");
+    }
+    { // Cancelling leaves nothing half done.
+        Processor p; p.prepareToPlay (48000, 512);
+        auto& s = p.session;
+        fx::Builder b (120.0); for (int i = 0; i < 230; ++i) b.kick (0.1 + i * 0.5);
+        s.adoptAudio (std::make_shared<Audio> (b.a), {});
+        s.extract();
+        s.cancelTask();
+        CHECK (! s.analyzing && s.status.contains ("cancelled"), "cancel analysis");
+        juce::MessageManager::getInstance()->runDispatchLoopUntil (500);
+        CHECK (s.regions.empty(), "cancelled analysis delivered");
+        s.extract();
+        CHECK (pumpUntil ([&] { return ! s.analyzing; }, 60000) && s.regions.size() == 230, "extract after cancel");
+
+        const auto out = dir.getChildFile ("cancelled");
+        s.exportRegions (out, false);
+        s.cancelTask();
+        CHECK (pumpUntil ([&] { return ! s.exporting; }), "cancel export");
+        CHECK (out.findChildFiles (juce::File::findFiles, false, "*.wav").isEmpty() && s.status.contains ("cancelled"), "files left behind");
+
+        s.loadFile (srcFile);
+        s.cancelTask();
+        CHECK (! s.loading && s.source != nullptr && s.regions.size() == 230, "cancel load changed the session");
+    }
+    { // MIDI mapping says what did not fit.
+        Processor p; p.prepareToPlay (48000, 512);
+        auto& s = p.session;
+        s.adoptAudio (demo (48000), {});
+        for (int i = 0; i < 4; ++i) s.addRegion (i * 1000, i * 1000 + 500);
+        s.selectAll(); s.mapSelectedToPads (126);
+        CHECK (s.statusIsError && s.status.contains ("2 did not fit") && s.regions[2].midiNote == -1, "mapping feedback");
     }
     { // Theme contrast (WCAG).
         auto lum = [] (std::uint32_t c)

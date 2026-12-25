@@ -16,7 +16,7 @@ bool Recorder::start (int channels, double sampleRate)
     data.assign ((size_t) channels, {});
     rate = sampleRate;
     limit = std::min<Index> ((Index) (sampleRate * 60 * 30), kMaxSamplesTimesChannels / channels);
-    written = 0; dropped = false; full = false;
+    written = 0; lost = 0; full = false; paused = false;
     startThread();
     recording = true;
     return true;
@@ -24,11 +24,16 @@ bool Recorder::start (int channels, double sampleRate)
 
 void Recorder::push (const juce::AudioBuffer<float>& in, int channels)
 {
-    if (! recording.load() || ! lock.tryLock()) return;
+    if (! recording.load() || paused.load()) return;
+    const int n = in.getNumSamples();
+    if (! lock.tryLock())
+    {
+        if (recording.load()) lost += n; // never drop without saying so
+        return;
+    }
     if (fifo != nullptr)
     {
-        const int n = in.getNumSamples();
-        if (fifo->getFreeSpace() < n) dropped = true;
+        if (fifo->getFreeSpace() < n) lost += n;
         else
         {
             const auto w = fifo->write (n);
@@ -53,14 +58,22 @@ void Recorder::drain()
     const int take = (int) std::min<Index> (r.blockSize1 + r.blockSize2, limit - written.load());
     if (take <= 0) { if (written.load() >= limit) full = true; return; }
     const int first = std::min (take, r.blockSize1);
-    for (int c = 0; c < ring.getNumChannels(); ++c)
+    try
     {
-        auto& d = data[(size_t) c];
-        const float* src = ring.getReadPointer (c);
-        d.insert (d.end(), src + r.startIndex1, src + r.startIndex1 + first);
-        d.insert (d.end(), src + r.startIndex2, src + r.startIndex2 + (take - first));
+        for (int c = 0; c < ring.getNumChannels(); ++c)
+        {
+            auto& d = data[(size_t) c];
+            const float* src = ring.getReadPointer (c);
+            d.insert (d.end(), src + r.startIndex1, src + r.startIndex1 + first);
+            d.insert (d.end(), src + r.startIndex2, src + r.startIndex2 + (take - first));
+        }
+        written += take;
     }
-    written += take;
+    catch (const std::bad_alloc&)
+    {
+        for (auto& d : data) d.resize ((size_t) written.load()); // keep channels aligned
+        full = true;
+    }
 }
 
 void Recorder::run()
@@ -71,7 +84,7 @@ void Recorder::run()
 std::shared_ptr<Audio> Recorder::stop()
 {
     if (! recording.exchange (false)) return {};
-    stopThread (2000);
+    stopThread (-1);
     lock.lock(); lock.unlock(); // any push in progress has finished
     drain();
     if (written.load() == 0) return {};
@@ -94,7 +107,7 @@ Processor::Processor()
 Processor::~Processor()
 {
     stopTimer();
-    stopCapture (false); // closing the plugin must not throw the take away
+    stopCapture (false, true); // closing the plugin must not throw the take away
 }
 
 void Processor::startCapture()
@@ -108,32 +121,16 @@ void Processor::startCapture()
 
 void Processor::stopCapture (bool adopt)
 {
-    if (! recorder.isRecording()) return;
-    const bool lost = recorder.overflowed();
-    auto a = recorder.stop();
-    if (a == nullptr) { session.setStatus ("Nothing was captured. Check that audio is reaching the plugin.", true); return; }
-    // NaN or infinity cannot be stored as audio; such a file would not load again.
-    Index invalid = 0;
-    for (auto& c : a->ch)
-        for (auto& v : c)
-            if (! std::isfinite (v)) { v = 0.0f; ++invalid; }
+    stopCapture (adopt, false);
+}
 
-    // Saved to disk so the project can reload it without bloating plugin state.
-    const auto file = Session::dataFolder().getChildFile ("Captures")
-                        .getChildFile ("capture-" + juce::Time::getCurrentTime().formatted ("%Y%m%d-%H%M%S") + ".wav")
-                        .getNonexistentSibling (false);
-    juce::String error;
-    const bool saved = writeWavFile (file, *a, WavFormat::Float32, 0, a->length(), error);
-    if (! adopt)
-    {
-        session.setStatus (saved ? "Capture stopped. Your one-shots are unchanged; the take is in " + file.getFullPathName() : "Capture could not be saved. " + error, true);
-        return;
-    }
-    session.adoptAudio (a, saved ? file : juce::File());
-    if (invalid > 0) session.setStatus ("The input held " + juce::String (invalid) + " invalid samples, stored as silence. Check the plugin before AQOREA.", true);
-    else if (! saved) session.setStatus ("Captured, but not saved to disk, so it will not reload with the project. " + error, true);
-    else if (lost) session.setStatus ("Captured with gaps: the computer could not keep up.", true);
-    else session.setStatus ("Captured " + juce::String (a->seconds(), 1) + " s. Press Extract.");
+void Processor::stopCapture (bool adopt, bool closing)
+{
+    if (! recorder.isRecording()) return;
+    auto a = recorder.stop();
+    const Index lost = recorder.lostSamples(); // read only after recording has stopped
+    if (a == nullptr) { session.setStatus ("Nothing was captured. Check that audio is reaching the plugin.", true); return; }
+    session.storeCapture (a, adopt, lost, closing);
 }
 
 void Processor::timerCallback()
@@ -144,6 +141,8 @@ void Processor::timerCallback()
 
 void Processor::prepareToPlay (double sampleRate, int)
 {
+    // A take cannot mix two rates: stop accepting input before the next block.
+    if (recorder.isRecording() && std::abs (hostRate.load() - sampleRate) > 0.01) recorder.pause();
     hostRate = sampleRate;
     auto apply = [this, sampleRate]
     {

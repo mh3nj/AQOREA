@@ -30,7 +30,7 @@ public:
         g.drawText ("ONE-SHOTS  " + juce::String ((int) session.regions.size()), r.removeFromLeft (200), juce::Justification::centredLeft);
         g.drawText (compact() ? "CONF." : "CONFIDENCE", r.removeFromRight (confWidth()), juce::Justification::centredRight);
         g.drawText ("NOTE", r.removeFromRight (noteWidth()), juce::Justification::centred);
-        g.drawText ("LENGTH", r.removeFromRight (lengthWidth()), juce::Justification::centredRight);
+        g.drawText (compact() ? "LEN." : "LENGTH", r.removeFromRight (lengthWidth()), juce::Justification::centredRight);
         g.setColour (rgb (look.p.line));
         g.drawHorizontalLine (23, 0.0f, (float) getWidth());
     }
@@ -185,6 +185,8 @@ public:
                 [&st] { return st.sensitivity * 100.0; }, [&st] (double v) { st.sensitivity = (float) v / 100.0f; });
         slider (0, "Min spacing", "Shortest gap between two events. 0 uses the mode default.", 0, 1000, 5, " ms",
                 [&st] { return (double) st.minSpacingMs; }, [&st] (double v) { st.minSpacingMs = (float) v; });
+        slider (0, "Longest tail", "Limit for a full tail that runs into later events. Press Extract or switch the tail policy to apply.", 500, 30000, 100, " ms",
+                [&st] { return (double) st.maxTailMs; }, [&st] (double v) { st.maxTailMs = (float) v; });
         slider (0, "Threshold window", "Span of the adaptive threshold.", 50, 1000, 10, " ms",
                 [&st] { return (double) st.thresholdWindowMs; }, [&st] (double v) { st.thresholdWindowMs = (float) v; });
         combo (0, "FFT window", "Spectral flux analysis size.", { "Auto", "512", "1024", "2048", "4096", "8192" },
@@ -229,8 +231,21 @@ public:
         });
         action (1, "Map selection to pads", "Consecutive MIDI notes starting at C1 (36).", [this] { session.mapSelectedToPads (36); });
 
-        combo (2, "Export format", "Match source keeps the bit depth.", { "Match source", "16-bit PCM", "24-bit PCM", "32-bit PCM", "32-bit float" },
+        combo (2, "Export format", "Match source keeps the bit depth.", { "Match source", "16-bit PCM", "24-bit PCM", "32-bit PCM", "32-bit float", "8-bit PCM" },
                [this] { return session.exportFormat + 2; }, [this] (int id) { session.exportFormat = id - 2; });
+        action (2, "Copy source to folder", "Copy the source next to your project and use that copy, so the project can move with it.", [this]
+        {
+            chooser = std::make_unique<juce::FileChooser> ("Copy the source into", session.sourceFile.getParentDirectory());
+            chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories,
+                                  [this] (const juce::FileChooser& c) { if (c.getResult() != juce::File()) session.copySourceTo (c.getResult()); });
+        });
+        action (2, "Show storage folder", "Captures and dragged files live here. Projects may refer to them, so AQOREA never deletes them.", [this]
+        {
+            const auto mb = (double) Session::storageBytes() / 1048576.0;
+            session.setStatus ("AQOREA files use " + juce::String (mb, 1) + " MB. Delete only what no project of yours still uses.");
+            Session::dataFolder().createDirectory();
+            Session::dataFolder().revealToUser();
+        });
         patternLabel.setText ("File name  {name} {index} {note} {source}", juce::dontSendNotification);
         pattern.setTooltip ("Tokens: {name} {index} {note} {source}");
         pattern.onTextChange = [this] { session.exportPattern = pattern.getText(); };
@@ -260,7 +275,7 @@ public:
             {
                 t << "Selected\nSamples " << juce::String (r->start) << " to " << juce::String (r->end) << "\nAttack at " << juce::String (r->onset) << "\n";
                 if (r->pitchHz > 0) t << "Pitch " << juce::String (r->pitchHz, 1) << " Hz\n";
-                if (r->cutByNext) t << "Still sounding where the next event starts\n";
+                if (r->cutByNext) t << "Still sounding when the next event starts\n";
             }
         }
         else t = "No source loaded.";
@@ -404,6 +419,7 @@ private:
     std::vector<std::unique_ptr<Row>> rows;
     juce::Label patternLabel, info;
     juce::TextEditor pattern;
+    std::unique_ptr<juce::FileChooser> chooser;
     int page = 0;
 };
 }

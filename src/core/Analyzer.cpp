@@ -1,6 +1,7 @@
 #include "Analyzer.h"
 #include <chrono>
 #include <cmath>
+#include <array>
 #include <cstring>
 
 namespace aq
@@ -93,6 +94,7 @@ Profile profileFor (Mode m)
         case Mode::Transient: return { 1024,  40.0f, 0.10f, 3.0f };
         case Mode::Musical:   return { 2048,  90.0f, 0.12f, 1.5f };
         case Mode::Texture:   return { 4096, 250.0f, 0.30f, 9.0f };
+        case Mode::Auto:      return { 1024,  40.0f, 0.10f, 3.0f };
     }
     return { 1024, 40.0f, 0.10f, 3.0f };
 }
@@ -179,6 +181,41 @@ Index quietStart (const Audio& a, const std::vector<int>& chans, Index onset, In
     }
     return best;
 }
+float tailGateDb (const Settings& s, float noiseFloorDb, float peakDb)
+{
+    // Relative to the file peak, but never inside the noise floor.
+    return std::min (std::max (peakDb + s.silenceDb, noiseFloorDb + 6.0f), peakDb - 20.0f);
+}
+// Auto mode watches five bands separately, so a quiet hat over a loud pad or a
+// hat just after a kick still shows as a rise somewhere.
+constexpr int kBands = 5;
+constexpr float kBandEdges[kBands + 1] = { 0.0f, 150.0f, 600.0f, 2500.0f, 7000.0f, 1.0e9f };
+using BandValues = std::array<float, kBands>;
+
+// Level rise of each band over its own recent minimum, in dB, per frame.
+std::vector<BandValues> bandRises (const std::vector<BandValues>& db)
+{
+    const size_t frames = db.size();
+    BandValues floor {};
+    float loudest = -300.0f;
+    for (auto& f : db) for (float v : f) loudest = std::max (loudest, v);
+    std::vector<float> sorted (frames);
+    for (int b = 0; b < kBands; ++b)
+    {
+        for (size_t f = 0; f < frames; ++f) sorted[f] = db[f][(size_t) b];
+        std::sort (sorted.begin(), sorted.end());
+        floor[(size_t) b] = std::max (sorted[frames / 10] + 6.0f, loudest - 60.0f);
+    }
+    std::vector<BandValues> out (frames);
+    for (size_t f = 0; f < frames; ++f)
+        for (int b = 0; b < kBands; ++b)
+        {
+            float before = 1000.0f;
+            for (size_t k = 1; k <= 4; ++k) before = std::min (before, f >= k ? db[f - k][(size_t) b] : -300.0f);
+            out[f][(size_t) b] = std::max (0.0f, db[f][(size_t) b] - std::max (before, floor[(size_t) b]));
+        }
+    return out;
+}
 } // namespace
 
 void measureLevels (const Audio& a, const Settings& s, float& peakDb, float& noiseFloorDb)
@@ -202,8 +239,7 @@ void findEnd (const Audio& a, const Settings& s, float noiseFloorDb, float peakD
     const auto chans = analysisChannels (a, s);
     limit = std::clamp<Index> (limit, onset, a.length());
 
-    // Gate: relative to the file peak, but never inside the noise floor.
-    const float gateDb = std::min (std::max (peakDb + s.silenceDb, noiseFloorDb + 6.0f), peakDb - 20.0f);
+    const float gateDb = tailGateDb (s, noiseFloorDb, peakDb);
     const float gate = std::pow (10.0f, gateDb / 20.0f);
     const Index hold = std::max<Index> (1, (Index) (s.holdMs * 0.001 * sr));
 
@@ -235,6 +271,64 @@ void findEnd (const Audio& a, const Settings& s, float noiseFloorDb, float peakD
         body = std::max (lastLoud, std::min (limit, onset + block));
         end = limit;
     }
+}
+
+namespace
+{
+// Time in seconds, from onset, at which the sound's own decay reaches the gate.
+// Fitted to the clean stretch before the next event. Negative when that stretch
+// is too short or too irregular to show a decay.
+double predictDecay (const Audio& a, const std::vector<int>& chans, Index onset, Index next, float gateDb)
+{
+    const double sr = a.sampleRate;
+    const Index block = std::max<Index> (1, (Index) std::llround (sr * 0.005));
+    std::vector<float> db;
+    for (Index from = onset; from + block <= next; from += block)
+    {
+        double sum = 0;
+        for (int c : chans)
+            for (Index i = from; i < from + block; ++i) sum += (double) a.ch[(size_t) c][(size_t) i] * a.ch[(size_t) c][(size_t) i];
+        db.push_back (toDb ((float) std::sqrt (sum / (double) (block * (Index) chans.size()))));
+    }
+    if (db.size() < 12) return -1;
+    const size_t peak = (size_t) (std::max_element (db.begin(), db.end()) - db.begin());
+    // Fit the later half after the peak: it is closer to how the tail behaves.
+    const size_t from = peak + (db.size() - peak) / 4, n = db.size() - from;
+    if (n < 8) return -1;
+    double sx = 0, sy = 0, sxx = 0, sxy = 0;
+    for (size_t i = from; i < db.size(); ++i)
+    {
+        const double x = (double) i, y = db[i];
+        sx += x; sy += y; sxx += x * x; sxy += x * y;
+    }
+    const double slope = ((double) n * sxy - sx * sy) / ((double) n * sxx - sx * sx); // dB per block
+    const double at0 = (sy - slope * sx) / (double) n;
+    double err = 0;
+    for (size_t i = from; i < db.size(); ++i) { const double d = db[i] - (at0 + slope * (double) i); err += d * d; }
+    const double perSecond = slope * sr / (double) block;
+    if (perSecond > -12.0 || std::sqrt (err / (double) n) > 4.0) return -1;
+    return std::max (0.0, ((double) gateDb - at0) / slope) * (double) block / sr;
+}
+}
+
+void findTail (const Audio& a, const Settings& s, float noiseFloorDb, float peakDb,
+               Index onset, Index next, Index& body, Index& end, bool& cutByNext)
+{
+    const Index n = a.length();
+    next = std::clamp<Index> (next, onset, n);
+    findEnd (a, s, noiseFloorDb, peakDb, onset, next, body, end, cutByNext);
+    if (s.tail == TailPolicy::NextEvent || ! cutByNext || next >= n) return;
+
+    const double sr = a.sampleRate;
+    Index cap = std::max (next, std::min (n, onset + (Index) (std::max (0.0f, s.maxTailMs) * 0.001 * sr)));
+    const double decay = predictDecay (a, analysisChannels (a, s), onset, next, tailGateDb (s, noiseFloorDb, peakDb));
+    // Generous margin: a tail that is slightly long can be trimmed, a cut one is lost.
+    if (decay >= 0) cap = std::min (cap, std::max (next, onset + (Index) ((1.25 * decay + 0.15) * sr)));
+
+    Index fullBody = 0, fullEnd = 0; bool cutAtCap = false;
+    findEnd (a, s, noiseFloorDb, peakDb, onset, cap, fullBody, fullEnd, cutAtCap);
+    body = std::max (body, fullBody);
+    end = std::max (end, fullEnd);
 }
 
 float detectPitchHz (const Audio& a, Index start, Index end)
@@ -309,7 +403,7 @@ std::string midiName (int note)
     return std::string (names[note % 12]) + std::to_string (note / 12 - 2);
 }
 
-Analysis analyze (const Audio& a, const Settings& s, const std::atomic<bool>* cancel)
+Analysis analyze (const Audio& a, const Settings& s, const std::atomic<bool>* cancel, std::atomic<float>* progress)
 {
     const auto t0 = std::chrono::steady_clock::now();
     Analysis out;
@@ -317,7 +411,10 @@ Analysis analyze (const Audio& a, const Settings& s, const std::atomic<bool>* ca
     const double sr = a.sampleRate;
     if (n == 0 || a.channels() == 0 || sr <= 0) return out;
 
+    const bool autoMode = s.mode == Mode::Auto;
     const auto prof = profileFor (s.mode);
+    auto report = [progress] (float p) { if (progress != nullptr) progress->store (p); };
+    report (0.0f);
     const auto chans = analysisChannels (a, s);
     const int N = s.fftSize > 0 ? pow2AtLeast (std::clamp (s.fftSize, 256, 16384))
                                 : pow2AtLeast (std::max (256.0, prof.fft * sr / 48000.0));
@@ -346,10 +443,21 @@ Analysis analyze (const Audio& a, const Settings& s, const std::atomic<bool>* ca
     for (auto& p : prev) p.assign (chans.size(), std::vector<float> ((size_t) bins, 0.0f));
     std::vector<float> mag ((size_t) bins), flux ((size_t) frames, 0.0f), energy ((size_t) frames, -180.0f);
     const float norm = 100.0f / ((float) N * peak); // level independent
+    std::vector<BandValues> bandDb;
+    std::array<int, kBands + 1> edge {};
+    if (autoMode)
+    {
+        bandDb.assign ((size_t) frames, BandValues {});
+        for (int b = 0; b <= kBands; ++b) edge[(size_t) b] = std::min (bins, (int) std::ceil (kBandEdges[b] * (float) N / (float) sr));
+    }
 
     for (Index f = 0; f < frames; ++f)
     {
-        if (cancel != nullptr && (f & 63) == 0 && cancel->load()) { out.cancelled = true; return out; }
+        if ((f & 63) == 0)
+        {
+            if (cancel != nullptr && cancel->load()) { out.cancelled = true; return out; }
+            report (0.6f * (float) f / (float) frames);
+        }
         const Index first = (f + 1) * hop - N;
         double e = 0;
         for (size_t c = 0; c < chans.size(); ++c)
@@ -363,6 +471,10 @@ Analysis analyze (const Audio& a, const Settings& s, const std::atomic<bool>* ca
                 buf[(size_t) i] = v * window[(size_t) i];
             }
             transform.magnitudes (buf.data(), spec.data());
+            if (autoMode)
+                for (int b = 0; b < kBands; ++b)
+                    for (int k = edge[(size_t) b]; k < edge[(size_t) b + 1]; ++k)
+                        bandDb[(size_t) f][(size_t) b] += spec[(size_t) k] * spec[(size_t) k]; // energy for now
             auto& old = prev[(size_t) (f % lag)][c];
             for (int k = 0; k < bins; ++k) mag[(size_t) k] = fastLog1p (spec[(size_t) k] * norm * 10.0f);
             float sum = 0;
@@ -381,7 +493,10 @@ Analysis analyze (const Audio& a, const Settings& s, const std::atomic<bool>* ca
         }
         flux[(size_t) f] /= (float) chans.size();
         energy[(size_t) f] = toDb ((float) std::sqrt (e / (double) (2 * hop * (int) chans.size())));
+        if (autoMode)
+            for (auto& v : bandDb[(size_t) f]) v = 10.0f * std::log10 (v / ((float) chans.size() * (float) N * (float) N) + 1.0e-14f);
     }
+    const auto bands = autoMode ? bandRises (bandDb) : std::vector<BandValues>();
 
     // Novelty: flux scaled to its 98th percentile, plus energy rise.
     {
@@ -400,7 +515,9 @@ Analysis analyze (const Audio& a, const Settings& s, const std::atomic<bool>* ca
         before = std::max (before, gateDb - 6.0f);
         rise[(size_t) f] = std::max (0.0f, energy[(size_t) f] - before);
         const bool audible = energy[(size_t) f] > gateDb;
-        nov[(size_t) f] = audible ? 0.6f * flux[(size_t) f] + 0.4f * std::min (rise[(size_t) f] / 18.0f, 1.0f) : 0.0f;
+        float up = rise[(size_t) f];
+        if (autoMode) for (float v : bands[(size_t) f]) up = std::max (up, v - 3.0f);
+        nov[(size_t) f] = audible ? 0.6f * flux[(size_t) f] + 0.4f * std::min (up / 18.0f, 1.0f) : 0.0f;
     }
 
     // Adaptive threshold: local median plus an offset set by sensitivity.
@@ -417,6 +534,23 @@ Analysis analyze (const Audio& a, const Settings& s, const std::atomic<bool>* ca
     out.novelty = nov;
     out.threshold = thr;
 
+    // Auto: when the spectrum keeps changing all the time (rain, wind, ambience),
+    // peaks are not events. Treat the material as texture instead.
+    if (autoMode)
+    {
+        auto sorted = thr;
+        std::nth_element (sorted.begin(), sorted.begin() + (std::ptrdiff_t) sorted.size() / 2, sorted.end());
+        if (sorted[sorted.size() / 2] - delta > 0.35f)
+        {
+            Settings texture = s;
+            texture.mode = Mode::Texture;
+            texture.fftSize = 0;
+            auto result = analyze (a, texture, cancel, progress);
+            result.character = Mode::Texture;
+            return result;
+        }
+    }
+
     // Peak picking with hysteresis: after an event the novelty has to drop below
     // part of the threshold before the next one can be accepted.
     const float spacingMs = s.minSpacingMs > 0 ? s.minSpacingMs : prof.minSpacingMs;
@@ -425,7 +559,32 @@ Analysis analyze (const Audio& a, const Settings& s, const std::atomic<bool>* ca
     const auto env1 = blockRms (a, chans, msBlock);
     const float floorAmp = std::pow (10.0f, std::max (out.noiseFloorDb + 6.0f, out.peakDb - 60.0f) / 20.0f);
 
-    struct Event { Index onset; float strength, riseDb; };
+    struct Event { Index onset; float strength, riseDb; BandValues band {}; };
+    // High-passed copy, built only if an event is visible mainly in the upper bands.
+    Audio edges;
+    std::vector<float> edgeEnv;
+    float edgeFloor = 0;
+    auto refineHigh = [&] (Index coarse)
+    {
+        if (edges.ch.empty())
+        {
+            edges.sampleRate = sr;
+            for (int c : chans)
+            {
+                const auto& x = a.ch[(size_t) c];
+                std::vector<float> y ((size_t) n, 0.0f);
+                for (Index i = 2; i < n; ++i) y[(size_t) i] = x[(size_t) i] - 2.0f * x[(size_t) i - 1] + x[(size_t) i - 2];
+                edges.ch.push_back (std::move (y));
+            }
+            std::vector<int> all; for (int c = 0; c < edges.channels(); ++c) all.push_back (c);
+            edgeEnv = blockRms (edges, all, msBlock);
+            auto sorted = edgeEnv;
+            std::sort (sorted.begin(), sorted.end());
+            edgeFloor = sorted[sorted.size() / 10] * 3.0f + 1.0e-6f;
+        }
+        std::vector<int> all; for (int c = 0; c < edges.channels(); ++c) all.push_back (c);
+        return refineOnset (edges, all, edgeEnv, msBlock, coarse, 2 * hop + (Index) (0.005 * sr), edgeFloor);
+    };
     std::vector<Event> events;
     bool armed = true;
     float minSince = 0.0f;
@@ -444,16 +603,48 @@ Analysis analyze (const Audio& a, const Settings& s, const std::atomic<bool>* ca
         for (Index k = std::max<Index> (0, f - 2); k <= std::min (frames - 1, f + 2); ++k)
             riseDb = std::max (riseDb, rise[(size_t) k]);
 
-        const Index coarse = std::min<Index> (n - 1, f * hop + hop / 2);
-        const Index onset = refineOnset (a, chans, env1, msBlock, coarse, 2 * hop + (Index) (0.01 * sr), floorAmp);
+        BandValues band {};
+        float bandRise = 0;
+        int top = 0;
+        if (autoMode)
+        {
+            for (Index k = std::max<Index> (0, f - 2); k <= std::min (frames - 1, f + 2); ++k)
+                for (int b = 0; b < kBands; ++b) band[(size_t) b] = std::max (band[(size_t) b], bands[(size_t) k][(size_t) b]);
+            // The lowest band holds only a few bins and jumps about on noise, so it
+            // cannot start an event by itself. Kicks show in the overall level.
+            for (int b = 1; b < kBands; ++b) if (band[(size_t) b] > bandRise) { bandRise = band[(size_t) b]; top = b; }
+        }
 
-        const bool strong = v > thr[(size_t) f] && riseDb >= prof.minRiseDb * (1.5f - sens);
-        if (! strong || ! armed || (! events.empty() && onset - events.back().onset < spacing))
+        const Index coarse = std::min<Index> (n - 1, f * hop + hop / 2);
+        const bool highOnly = autoMode && top >= 3 && riseDb < 6.0f && bandRise >= 9.0f;
+        const Index onset = highOnly ? refineHigh (coarse)
+                                     : refineOnset (a, chans, env1, msBlock, coarse, 2 * hop + (Index) (0.01 * sr), floorAmp);
+
+        bool strong = v > thr[(size_t) f] && riseDb >= prof.minRiseDb * (1.5f - sens);
+        // A band rise counts only with real spectral change, which keeps vibrato and
+        // low-note ripple from reading as new events.
+        float change = 0;
+        for (Index k = std::max<Index> (0, f - 2); k <= std::min (frames - 1, f + 2); ++k) change = std::max (change, flux[(size_t) k]);
+        if (autoMode) strong = strong || (v > thr[(size_t) f] && bandRise >= 10.0f * (1.5f - sens) && change >= 0.5f);
+
+        // A second sound shortly after another one, in a band the first one left
+        // alone, is a separate event even inside the minimum spacing.
+        bool other = false;
+        if (autoMode && ! events.empty() && s.minSpacingMs <= 0)
+        {
+            const Index gap = onset - events.back().onset;
+            const float before = events.back().band[(size_t) top];
+            other = change >= 0.5f && gap >= (Index) (0.018 * sr) && gap < (Index) (0.12 * sr) && top >= 3
+                    && bandRise >= 12.0f * (1.5f - sens) && bandRise - before >= 8.0f && v > thr[(size_t) f] * 0.7f;
+        }
+        const bool tooClose = ! events.empty() && onset - events.back().onset < spacing;
+        if (! other && (! strong || ! armed || tooClose))
         {
             out.weak.push_back (onset);
             continue;
         }
-        events.push_back ({ onset, (v - thr[(size_t) f]) / (thr[(size_t) f] + 0.05f), riseDb });
+        events.push_back ({ onset, std::max (0.0f, v - thr[(size_t) f]) / (thr[(size_t) f] + 0.05f),
+                            std::max (riseDb, bandRise), band });
         armed = false;
         minSince = v;
     }
@@ -519,7 +710,7 @@ Analysis analyze (const Audio& a, const Settings& s, const std::atomic<bool>* ca
         r.start = starts[i];
         r.onset = events[i].onset;
         const Index limit = i + 1 < starts.size() ? starts[i + 1] : n;
-        findEnd (a, s, out.noiseFloorDb, out.peakDb, r.onset, limit, r.body, r.end, r.cutByNext);
+        findTail (a, s, out.noiseFloorDb, out.peakDb, r.onset, limit, r.body, r.end, r.cutByNext);
         const float fromStrength = std::clamp (events[i].strength / 2.0f, 0.0f, 1.0f);
         const float fromRise = std::clamp ((events[i].riseDb - 3.0f) / 24.0f, 0.0f, 1.0f);
         r.confidence = std::clamp (0.3f + 0.3f * fromStrength + 0.38f * fromRise, 0.05f, 0.98f);
@@ -532,6 +723,7 @@ Analysis analyze (const Audio& a, const Settings& s, const std::atomic<bool>* ca
             r.midiNote = -1;
         }
         out.regions.push_back (r);
+        report (0.7f + 0.3f * (float) (i + 1) / (float) events.size());
     }
 
     out.elapsedMs = std::chrono::duration<double, std::milli> (std::chrono::steady_clock::now() - t0).count();

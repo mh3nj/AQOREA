@@ -132,7 +132,11 @@ public:
                     }
                     else { v.active = false; break; }
                 }
-                for (int c = 0; c < numOut; ++c)
+                // A mono output gets the average of the first two channels, so that
+                // nothing panned to one side disappears from the preview.
+                if (numOut == 1 && srcCh > 1)
+                    out[0][from + i] += 0.5f * (sample (v, 0) + sample (v, 1));
+                else for (int c = 0; c < numOut; ++c)
                 {
                     if (srcCh > 1 && c >= srcCh) continue; // mono plays on all outputs
                     out[c][from + i] += sample (v, srcCh == 1 ? 0 : c);

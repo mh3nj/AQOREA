@@ -14,47 +14,184 @@ static bool sameBits (const std::vector<float>& a, const float* b)
     return std::memcmp (a.data(), b, a.size() * sizeof (float)) == 0;
 }
 
-static void detectionReport (const std::vector<fx::Fixture>& set, const char* title)
+struct Score { int tp = 0, fp = 0, fn = 0; double meanMs = 0, maxMs = 0; };
+
+static Score score (const std::vector<Region>& regions, const std::vector<Index>& truth, double sr, double tolMs)
+{
+    Score sc;
+    std::vector<bool> used (regions.size(), false);
+    double sum = 0;
+    for (auto t : truth)
+    {
+        int best = -1; double bd = tolMs;
+        for (size_t i = 0; i < regions.size(); ++i)
+        {
+            const double d = std::abs ((double) (regions[i].onset - t)) * 1000.0 / sr;
+            if (! used[i] && d <= bd) { bd = d; best = (int) i; }
+        }
+        if (best < 0) ++sc.fn; else { used[(size_t) best] = true; ++sc.tp; sum += bd; sc.maxMs = std::max (sc.maxMs, bd); }
+    }
+    sc.fp = (int) regions.size() - sc.tp;
+    sc.meanMs = sc.tp ? sum / sc.tp : 0.0;
+    return sc;
+}
+
+static void printTotal (const char* label, const Score& t)
+{
+    std::printf ("  %-10s TP %d, FP %d, FN %d, precision %.3f, recall %.3f\n", label, t.tp, t.fp, t.fn,
+                 t.tp + t.fp ? (double) t.tp / (t.tp + t.fp) : 0.0, t.tp + t.fn ? (double) t.tp / (t.tp + t.fn) : 0.0);
+}
+
+// Scores the manual mode that suits each fixture and Auto, side by side.
+static void detectionReport (const std::vector<fx::Fixture>& set, const char* title, bool enforce)
 {
     std::printf ("\n%s\n", title);
-    std::printf ("%-34s %5s %3s %3s %3s %9s %9s %8s\n", "fixture", "truth", "TP", "FP", "FN", "mean ms", "max ms", "time ms");
-    int TP = 0, FP = 0, FN = 0;
+    std::printf ("%-34s %5s | %-13s | %-13s %9s\n", "fixture", "truth", "manual FP FN", "auto   FP FN", "auto max ms");
+    Score manual, automatic;
     for (auto& f : set)
     {
-        Settings s; s.mode = (Mode) f.mode;
-        const auto r = analyze (f.audio, s);
-        const auto again = analyze (f.audio, s);
-        CHECK (r.regions.size() == again.regions.size(), "%s not deterministic", f.name.c_str());
-        for (size_t i = 0; i < std::min (r.regions.size(), again.regions.size()); ++i)
-            CHECK (r.regions[i].start == again.regions[i].start && r.regions[i].end == again.regions[i].end, "%s not deterministic", f.name.c_str());
-
-        std::vector<bool> used (r.regions.size(), false);
-        int tp = 0, fn = 0; double sum = 0, mx = 0;
-        for (auto t : f.truth)
+        Score got[2];
+        for (int pass = 0; pass < 2; ++pass)
         {
-            int best = -1; double bd = f.tolMs;
-            for (size_t i = 0; i < r.regions.size(); ++i)
+            Settings s; s.mode = pass == 0 ? (Mode) f.mode : Mode::Auto;
+            const auto r = analyze (f.audio, s);
+            const auto again = analyze (f.audio, s);
+            CHECK (r.regions.size() == again.regions.size(), "%s not deterministic", f.name.c_str());
+            for (size_t i = 0; i < std::min (r.regions.size(), again.regions.size()); ++i)
+                CHECK (r.regions[i].start == again.regions[i].start && r.regions[i].end == again.regions[i].end, "%s not deterministic", f.name.c_str());
+            got[pass] = score (r.regions, f.truth, f.audio.sampleRate, f.tolMs);
+            auto& total = pass == 0 ? manual : automatic;
+            total.tp += got[pass].tp; total.fp += got[pass].fp; total.fn += got[pass].fn;
+
+            for (auto& g : r.regions)
             {
-                const double d = std::abs ((double) (r.regions[i].onset - t)) * 1000.0 / f.audio.sampleRate;
-                if (! used[i] && d <= bd) { bd = d; best = (int) i; }
+                CHECK (g.start >= 0 && g.start <= g.onset && g.onset < g.end && g.end <= f.audio.length(), "%s bad bounds", f.name.c_str());
+                const auto y = slice (f.audio, g.start, g.end);
+                CHECK (y.length() == g.size() && y.channels() == f.audio.channels() && y.sampleRate == f.audio.sampleRate, "%s slice shape", f.name.c_str());
+                for (int c = 0; c < y.channels(); ++c)
+                    CHECK (sameBits (y.ch[(size_t) c], f.audio.ch[(size_t) c].data() + g.start), "%s slice altered samples", f.name.c_str());
             }
-            if (best < 0) ++fn; else { used[(size_t) best] = true; ++tp; sum += bd; mx = std::max (mx, bd); }
         }
-        const int fp = (int) r.regions.size() - tp;
-        TP += tp; FP += fp; FN += fn;
-        std::printf ("%-34s %5d %3d %3d %3d %9.2f %9.2f %8.1f\n", f.name.c_str(), (int) f.truth.size(), tp, fp, fn, tp ? sum / tp : 0.0, mx, r.elapsedMs);
+        std::printf ("%-34s %5d |      %3d %3d  |      %3d %3d  %9.2f\n", f.name.c_str(), (int) f.truth.size(),
+                     got[0].fp, got[0].fn, got[1].fp, got[1].fn, got[1].maxMs);
+        if (enforce)
+            CHECK (got[1].fn <= f.autoMissed && got[1].fp <= f.autoExtra, "%s: Auto got worse (missed %d, extra %d)", f.name.c_str(), got[1].fn, got[1].fp);
+    }
+    printTotal ("manual", manual);
+    printTotal ("auto", automatic);
+}
 
-        for (auto& g : r.regions)
+static std::string manifest()
+{
+    std::string out = "fixture,source,sample_rate,channels,manual_mode,tolerance_ms,expected_regions,auto_max_missed,auto_max_extra,expected_tail,truth_seconds\n";
+    auto add = [&out] (const std::vector<fx::Fixture>& set, const char* source)
+    {
+        const char* modes[] = { "transient", "musical", "texture" };
+        for (auto& f : set)
         {
-            CHECK (g.start >= 0 && g.start <= g.onset && g.onset < g.end && g.end <= f.audio.length(), "%s bad bounds", f.name.c_str());
-            const auto y = slice (f.audio, g.start, g.end);
-            CHECK (y.length() == g.size() && y.channels() == f.audio.channels() && y.sampleRate == f.audio.sampleRate, "%s slice shape", f.name.c_str());
-            for (int c = 0; c < y.channels(); ++c)
-                CHECK (sameBits (y.ch[(size_t) c], f.audio.ch[(size_t) c].data() + g.start), "%s slice altered samples", f.name.c_str());
+            Settings s; s.mode = Mode::Auto;
+            int overlapping = 0;
+            const auto r = analyze (f.audio, s);
+            for (size_t i = 0; i + 1 < r.regions.size(); ++i) overlapping += r.regions[i].end > r.regions[i + 1].start ? 1 : 0;
+            char line[256];
+            std::snprintf (line, sizeof line, "\"%s\",%s,%g,%d,%s,%g,%d,%d,%d,%s,", f.name.c_str(), source, f.audio.sampleRate,
+                           f.audio.channels(), modes[f.mode], f.tolMs, (int) f.truth.size(), f.autoMissed, f.autoExtra,
+                           overlapping > 0 ? "overlaps next event" : "ends before next event");
+            out += line;
+            for (size_t i = 0; i < f.truth.size(); ++i)
+            {
+                std::snprintf (line, sizeof line, "%s%.3f", i ? ";" : "", (double) f.truth[i] / f.audio.sampleRate);
+                out += line;
+            }
+            out += '\n';
+        }
+    };
+    add (fx::all(), "synthetic");
+    add (fx::hard(), "synthetic-hard");
+    add (fx::heldOut(), "synthetic-held-out");
+    return out;
+}
+
+// Scores your own recordings. Each audio file needs a text file next to it,
+// same name plus ".onsets.txt", with one event time in seconds per line.
+static int evaluateFolder (const juce::File& folder)
+{
+    Score manual, automatic;
+    int files = 0;
+    for (auto& f : folder.findChildFiles (juce::File::findFiles, true, "*.wav;*.aif;*.aiff;*.flac;*.mp3;*.ogg"))
+    {
+        const auto marks = f.getSiblingFile (f.getFileNameWithoutExtension() + ".onsets.txt");
+        if (! marks.existsAsFile()) continue;
+        juce::String err;
+        const auto a = decodeFile (f, err);
+        if (a == nullptr) { std::printf ("%s: %s\n", f.getFileName().toRawUTF8(), err.toRawUTF8()); continue; }
+        std::vector<Index> truth;
+        for (auto& line : juce::StringArray::fromLines (marks.loadFileAsString()))
+            if (line.trim().isNotEmpty()) truth.push_back ((Index) (line.getDoubleValue() * a->sampleRate));
+        ++files;
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            Settings s; s.mode = pass == 0 ? Mode::Transient : Mode::Auto;
+            const auto sc = score (analyze (*a, s).regions, truth, a->sampleRate, 30.0);
+            std::printf ("%-40s %-9s truth %d, FP %d, FN %d, max %.1f ms\n", f.getFileName().toRawUTF8(),
+                         pass == 0 ? "transient" : "auto", (int) truth.size(), sc.fp, sc.fn, sc.maxMs);
+            auto& total = pass == 0 ? manual : automatic;
+            total.tp += sc.tp; total.fp += sc.fp; total.fn += sc.fn;
         }
     }
-    std::printf ("total: TP %d, FP %d, FN %d, precision %.3f, recall %.3f\n\n", TP, FP, FN,
-                 TP + FP ? (double) TP / (TP + FP) : 0.0, TP + FN ? (double) TP / (TP + FN) : 0.0);
+    if (files == 0) { std::printf ("No audio files with a matching .onsets.txt in that folder.\n"); return 1; }
+    printTotal ("transient", manual);
+    printTotal ("auto", automatic);
+    return 0;
+}
+
+// Full tails: overlapping decays, sustain, reverb and close hits.
+static void tails()
+{
+    Settings full; full.mode = Mode::Auto;
+    Settings cut = full; cut.tail = TailPolicy::NextEvent;
+
+    { // A long note with a kick in the middle of it.
+        fx::Builder b (8.0); b.note (0.2, 6.0, 220, 1.0); b.kick (1.0);
+        const auto f = analyze (b.a, full), c = analyze (b.a, cut);
+        CHECK (f.regions.size() == 2 && c.regions.size() == 2, "expected note and kick, got %d / %d", (int) f.regions.size(), (int) c.regions.size());
+        if (f.regions.size() == 2 && c.regions.size() == 2)
+        {
+            CHECK (c.regions[0].end <= c.regions[1].start, "cut policy must not overlap");
+            CHECK (f.regions[0].end > f.regions[1].start + 48000, "full tail stopped %.2f s", (double) f.regions[0].end / 48000);
+            CHECK (f.regions[0].end >= (Index) (4.0 * 48000), "note tail cut at %.2f s", (double) f.regions[0].end / 48000);
+            CHECK (f.regions[0].cutByNext, "overlap not reported");
+            const auto y = slice (b.a, f.regions[0].start, f.regions[0].end);
+            CHECK (sameBits (y.ch[0], b.a.ch[0].data() + f.regions[0].start), "overlapping region altered");
+        }
+    }
+    { // Sustain without decay must run to the longest tail, not stop at the next hit.
+        fx::Builder b (12.0); b.note (0.2, 11.0, 330, 0.02); b.snare (1.0, 0.9f);
+        Settings s = full; s.maxTailMs = 4000;
+        const auto f = analyze (b.a, s);
+        CHECK (! f.regions.empty() && std::abs (f.regions[0].size() - (Index) (4.0 * 48000)) < 4800,
+               "sustained tail %.2f s", f.regions.empty() ? 0.0 : (double) f.regions[0].size() / 48000);
+    }
+    { // Reverb-like noise tail under the next hit.
+        fx::Builder b (6.0); b.snare (0.2); b.add (0.2, 3.0, [&b] (double t) { return 0.15f * b.noise() * (float) std::exp (-t * 2.0); }, false); b.kick (0.7);
+        const auto f = analyze (b.a, full);
+        CHECK (f.regions.size() == 2 && f.regions[0].end > (Index) (1.8 * 48000), "reverb tail ends at %.2f s",
+               f.regions.empty() ? 0.0 : (double) f.regions[0].end / 48000);
+    }
+    { // A short decaying hit must not drag in the rest of a long loop.
+        fx::Builder b (20.0); for (int i = 0; i < 38; ++i) b.kick (0.1 + i * 0.5);
+        const auto f = analyze (b.a, full);
+        for (auto& r : f.regions) CHECK (r.size() < (Index) (1.6 * 48000), "kick one-shot is %.2f s", (double) r.size() / 48000);
+    }
+    // Full never ends earlier than cut, and both start at the same sample.
+    for (auto& set : { fx::all(), fx::hard(), fx::heldOut() })
+        for (auto& fixture : set)
+        {
+            const auto f = analyze (fixture.audio, full), c = analyze (fixture.audio, cut);
+            CHECK (f.regions.size() == c.regions.size(), "%s: policy changed detection", fixture.name.c_str());
+            for (size_t i = 0; i < std::min (f.regions.size(), c.regions.size()); ++i)
+                CHECK (f.regions[i].start == c.regions[i].start && f.regions[i].end >= c.regions[i].end, "%s: full tail shorter", fixture.name.c_str());
+        }
 }
 
 // Write a source file in a given format, decode it, export a region, decode the
@@ -104,17 +241,50 @@ static void roundTrips()
             }
     std::printf ("round trips: %d rate/channel/format combinations\n", cases);
 
+    // 8-bit sources export as 8-bit and stay exact, for every channel count.
+    for (int ch : { 1, 2, 6 })
+    {
+        fx::Builder b (0.1, 22050, ch, 5);
+        for (auto& c : b.a.ch) for (auto& v : c) v = (float) ((int) (b.rng() % 256) - 128) / 128.0f;
+        juce::String err;
+        const auto f1 = dir.getChildFile ("s8.wav"), f2 = dir.getChildFile ("c8.wav");
+        CHECK (writeWavFile (f1, b.a, WavFormat::UInt8, 0, b.a.length(), err), "write 8-bit");
+        auto src = decodeFile (f1, err);
+        CHECK (src != nullptr && src->kind == SampleKind::Int8 && matchSource (src->kind) == WavFormat::UInt8, "8-bit kind");
+        if (src == nullptr) continue;
+        CHECK (src->ch == b.a.ch, "8-bit decode differs");
+        CHECK (writeWavFile (f2, *src, matchSource (src->kind), 3, src->length() - 2, err), "export 8-bit");
+        auto cut = decodeFile (f2, err);
+        CHECK (cut != nullptr && cut->kind == SampleKind::Int8 && cut->ch == slice (*src, 3, src->length() - 2).ch, "8-bit export differs");
+    }
+
+    // Float files keep every bit, including values outside full scale.
+    {
+        Audio a; a.sampleRate = 48000; a.kind = SampleKind::Float32;
+        a.ch = { { 0.0f, -0.0f, 1.0f, -1.0f, 1.75f, -3.5f, 1.0e-40f, 1.0e-7f, 0.333333343f } };
+        juce::String err;
+        const auto f = dir.getChildFile ("float.wav");
+        CHECK (writeWavFile (f, a, WavFormat::Float32, 0, a.length(), err), "write float");
+        auto back = decodeFile (f, err);
+        CHECK (back != nullptr && back->length() == a.length() && sameBits (back->ch[0], a.ch[0].data()), "float bits changed");
+        std::atomic<bool> stop { true };
+        CHECK (decodeFile (f, err, &stop) == nullptr && err.isEmpty(), "cancelled decode");
+    }
+
     // FLAC and AIFF written by JUCE, decoded by AQOREA.
     for (const char* ext : { "flac", "aiff" })
+    for (int bits : { 16, 24 })
     {
         fx::Builder b (0.2, 44100, 2, 3);
         std::vector<std::vector<int>> pcm (2);
-        for (int c = 0; c < 2; ++c) for (auto& v : b.a.ch[(size_t) c]) { const int q = (int) (b.rng() % 16777216) - 8388608; pcm[(size_t) c].push_back (q * 256); v = (float) q / 8388608.0f; }
-        const auto f = dir.getChildFile (juce::String ("x.") + ext);
+        const int half = 1 << (bits - 1);
+        for (int c = 0; c < 2; ++c) for (auto& v : b.a.ch[(size_t) c])
+        { const int q = (int) (b.rng() % (unsigned) (2 * half)) - half; pcm[(size_t) c].push_back (q * (1 << (32 - bits))); v = (float) q / (float) half; }
+        const auto f = dir.getChildFile (juce::String ("x") + juce::String (bits) + "." + ext);
         juce::AudioFormatManager fm; fm.registerBasicFormats();
         {
             std::unique_ptr<juce::OutputStream> os (f.createOutputStream());
-            std::unique_ptr<juce::AudioFormatWriter> w (fm.findFormatForFileExtension (ext)->createWriterFor (os.get(), 44100, 2, 24, {}, 0));
+            std::unique_ptr<juce::AudioFormatWriter> w (fm.findFormatForFileExtension (ext)->createWriterFor (os.get(), 44100, 2, bits, {}, 0));
             CHECK (w != nullptr, "no %s writer", ext);
             if (w == nullptr) continue;
             os.release();
@@ -201,11 +371,11 @@ static int analyseFiles (int argc, char** argv)
         const auto a = decodeFile (juce::File::getCurrentWorkingDirectory().getChildFile (juce::String::fromUTF8 (argv[i])), err);
         if (a == nullptr) { std::printf ("%s: %s\n", argv[i], err.toRawUTF8()); ++bad; continue; }
         std::printf ("%s: %g Hz, %d ch, %lld samples\n", argv[i], a->sampleRate, a->channels(), a->length());
-        for (int m = 0; m < 3; ++m)
+        for (int m = 0; m < 4; ++m)
         {
             Settings s; s.mode = (Mode) m;
             const auto r = analyze (*a, s);
-            std::printf ("  %-9s %d regions:", m == 0 ? "transient" : m == 1 ? "musical" : "texture", (int) r.regions.size());
+            std::printf ("  %-9s %d regions:", m == 0 ? "transient" : m == 1 ? "musical" : m == 2 ? "texture" : "auto", (int) r.regions.size());
             for (size_t k = 0; k < std::min<size_t> (r.regions.size(), 16); ++k)
                 std::printf (" %.3f", (double) r.regions[k].onset / a->sampleRate);
             std::printf ("%s\n", r.regions.size() > 16 ? " ..." : "");
@@ -216,10 +386,17 @@ static int analyseFiles (int argc, char** argv)
 
 int main (int argc, char** argv)
 {
+    if (argc == 2 && std::strcmp (argv[1], "--manifest") == 0) { std::fputs (manifest().c_str(), stdout); return 0; }
+    if (argc == 3 && std::strcmp (argv[1], "--eval") == 0)
+        return evaluateFolder (juce::File::getCurrentWorkingDirectory().getChildFile (juce::String::fromUTF8 (argv[2])));
     if (argc > 1) return analyseFiles (argc, argv);
 
-    detectionReport (fx::all(), "Detection on synthetic fixtures (default settings per mode)");
-    detectionReport (fx::hard(), "Hard cases (measured, not required to pass)");
+    detectionReport (fx::all(), "Regression fixtures (synthetic)", true);
+    detectionReport (fx::hard(), "Hard cases (Auto held to measured limits)", true);
+    detectionReport (fx::heldOut(), "Held-out variations (reported only)", false);
+    CHECK (juce::File (AQ_MANIFEST).loadFileAsString().removeCharacters ("\r") == juce::String (manifest()),
+           "tests/manifest.csv is out of date: regenerate with aq_tests --manifest");
+    tails();
     behaviour();
     roundTrips();
     std::printf ("%d checks, %d failures\n", checks, failures);

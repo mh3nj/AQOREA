@@ -1,28 +1,114 @@
-# Builds and tests on Windows and Linux. This workflow has not been run yet.
+# Builds, tests and validates the VST3 on Windows, macOS and Linux.
 name: build
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
 jobs:
-  windows:
-    runs-on: windows-2022
+  build:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            platform: linux-x86_64
+            pluginval: pluginval_Linux.zip
+            sha256: c01c49d8063965c4c2dea8324468336768f5c9139e0b1caebde14c2400b55352
+          - os: windows-2022
+            platform: windows-x64
+            pluginval: pluginval_Windows.zip
+            sha256: c08e61ce3b96db41636f8ec7e76f4c7e2c13ebdac7fa1b5a1f52b4f32ec715ab
+          - os: macos-15
+            platform: macos-universal
+            pluginval: pluginval_macOS.zip
+            sha256: 3c4c533bda0c5059eea3ddaea752d757ee2025041f0f47e6bcb0e87f6082b29f
+    defaults:
+      run:
+        shell: bash
     steps:
-      - uses: actions/checkout@v4
-      - run: cmake -B build -A x64
-      - run: cmake --build build --config Release
-      - run: ctest --test-dir build -C Release --output-on-failure
-      - uses: actions/upload-artifact@v4
+      - uses: actions/checkout@v5
         with:
-          name: AQOREA-windows-x64
-          path: build/AQOREA_artefacts/Release/VST3
-  linux:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build zip libasound2-dev libfreetype-dev libfontconfig1-dev \
+            libx11-dev libxext-dev libxrandr-dev libxinerama-dev libxcursor-dev \
+            libxrender-dev libxcomposite-dev xvfb
+
+      - name: Configure
+        run: |
+          case "$RUNNER_OS" in
+            Linux)   cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release ;;
+            Windows) cmake -B build -A x64 ;;
+            macOS)   brew list ninja >/dev/null 2>&1 || brew install ninja
+                     cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" ;;
+          esac
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Engine tests
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Plugin tests
+        run: |
+          exe=build/aq_plugin_tests_artefacts/Release/aq_plugin_tests
+          if [ "$RUNNER_OS" = Linux ]; then xvfb-run -a "$exe"; else "$exe"; fi
+
+      - name: pluginval
+        run: |
+          curl -sSfL -o pluginval.zip "https://github.com/Tracktion/pluginval/releases/download/v1.0.4/${{ matrix.pluginval }}"
+          echo "${{ matrix.sha256 }}  pluginval.zip" | { if command -v sha256sum >/dev/null; then sha256sum -c -; else shasum -a 256 -c -; fi; }
+          unzip -q pluginval.zip -d pluginval
+          plugin="$PWD/build/AQOREA_artefacts/Release/VST3/AQOREA.vst3"
+          case "$RUNNER_OS" in
+            Linux)   xvfb-run -a pluginval/pluginval --strictness-level 10 --validate "$plugin" ;;
+            Windows) pluginval/pluginval.exe --strictness-level 10 --validate "$plugin" ;;
+            macOS)   pluginval/pluginval.app/Contents/MacOS/pluginval --strictness-level 10 --validate "$plugin" ;;
+          esac
+
+      - name: Package
+        run: |
+          name="AQOREA-${{ matrix.platform }}-vst3.zip"
+          cd build/AQOREA_artefacts/Release/VST3
+          if [ "$RUNNER_OS" = Windows ]; then 7z a "$GITHUB_WORKSPACE/$name" AQOREA.vst3 >/dev/null
+          else zip -qr "$GITHUB_WORKSPACE/$name" AQOREA.vst3; fi
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: AQOREA-${{ matrix.platform }}
+          path: AQOREA-${{ matrix.platform }}-vst3.zip
+          if-no-files-found: error
+
+  sanitizers:
+    name: AddressSanitizer and UBSan (Linux)
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y ninja-build libasound2-dev libfreetype-dev libfontconfig1-dev libx11-dev libxext-dev libxrandr-dev libxinerama-dev libxcursor-dev libxrender-dev libxcomposite-dev xvfb
-      - run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-      - run: cmake --build build
-      - run: ctest --test-dir build --output-on-failure
-      - run: xvfb-run -a ./build/aq_plugin_tests_artefacts/Release/aq_plugin_tests
-      - uses: actions/upload-artifact@v4
+      - uses: actions/checkout@v5
         with:
-          name: AQOREA-linux-x86_64
-          path: build/AQOREA_artefacts/Release/VST3
+          ref: ${{ inputs.ref || github.ref }}
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libasound2-dev libfreetype-dev libfontconfig1-dev \
+            libx11-dev libxext-dev libxrandr-dev libxinerama-dev libxcursor-dev \
+            libxrender-dev libxcomposite-dev xvfb
+      - run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DAQ_SANITIZE=address,undefined
+      - run: cmake --build build --target aq_tests aq_plugin_tests
+      - run: ctest --test-dir build --output-on-failure
+      - run: xvfb-run -a ./build/aq_plugin_tests_artefacts/RelWithDebInfo/aq_plugin_tests
+        env:
+          ASAN_OPTIONS: detect_leaks=0

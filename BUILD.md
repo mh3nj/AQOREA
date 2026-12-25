@@ -4,7 +4,7 @@
 
 - CMake 3.22 or newer
 - A C++17 compiler: GCC 13, Visual Studio 2022, or Xcode 15 or newer
-- JUCE 8.0.10, downloaded by CMake or supplied with `-DJUCE_DIR=/path/to/JUCE`
+- JUCE 8.0.10 (commit `3af3ce0`), downloaded by CMake or supplied with `-DJUCE_DIR=/path/to/JUCE`
 
 On Ubuntu:
 
@@ -42,7 +42,7 @@ The architecture option creates a universal binary for Apple silicon and Intel M
 
 The plugin is written to `build/AQOREA_artefacts/Release/VST3/AQOREA.vst3`.
 
-The release workflow builds and packages Linux, Windows, and macOS versions on their respective GitHub-hosted runners. JUCE 8 does not support MinGW, so Windows builds require Visual Studio.
+JUCE 8 does not support MinGW, so Windows builds require Visual Studio.
 
 ## Tests
 
@@ -51,7 +51,7 @@ ctest --test-dir build --output-on-failure
 xvfb-run -a ./build/aq_plugin_tests_artefacts/Release/aq_plugin_tests
 ```
 
-Add `-DAQ_BUILD_TESTS=OFF` to build the plugin alone.
+On Windows and macOS run `aq_plugin_tests` directly, without `xvfb-run`. Add `-DAQ_BUILD_TESTS=OFF` to build the plugin alone, or `-DAQ_SANITIZE=address,undefined` for a sanitizer build.
 
 To see what the detector finds in your own files:
 
@@ -59,4 +59,14 @@ To see what the detector finds in your own files:
 ./build/aq_tests_artefacts/Release/aq_tests loop.wav vocal.flac
 ```
 
-It prints the region count and up to 16 attack times for each mode.
+To score it against your own recordings, put a text file named like each audio file, ending in `.onsets.txt`, with one event time in seconds per line, then run:
+
+```sh
+./build/aq_tests_artefacts/Release/aq_tests --eval /path/to/folder
+```
+
+The files stay on your computer. `tests/manifest.csv` describes the built-in fixtures; after changing them, regenerate it with `aq_tests --manifest > tests/manifest.csv`.
+
+## Continuous integration
+
+`.github/workflows/build.yml` builds, tests and runs pluginval on Linux, Windows and macOS, with a separate sanitizer job. `release.yml` runs the same jobs for a `v*` tag before publishing the zips and their SHA-256 sums.

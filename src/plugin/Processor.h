@@ -18,7 +18,11 @@ public:
 
     bool isRecording() const { return recording.load(); }
     double seconds() const   { return rate > 0 ? (double) written.load() / rate : 0.0; }
-    bool overflowed() const  { return dropped.load(); }
+    bool overflowed() const  { return lost.load() > 0; }
+    Index lostSamples() const { return lost.load(); } // valid after stop() until the next start()
+    // Stops accepting input at once. The take is kept for stop().
+    void pause() { paused = true; }
+    SpinLock& lockForTest() { return lock; }
     bool reachedLimit() const { return full.load(); }
 
 private:
@@ -31,7 +35,8 @@ private:
     std::vector<std::vector<float>> data;
     double rate = 0;
     Index limit = 0;
-    std::atomic<bool> recording { false }, dropped { false }, full { false };
+    std::atomic<bool> recording { false }, paused { false }, full { false };
+    std::atomic<Index> lost { 0 };
     std::atomic<Index> written { 0 };
 };
 
@@ -69,6 +74,7 @@ public:
     void setStateInformation (const void*, int) override;
 
 private:
+    void stopCapture (bool adopt, bool closing);
     void timerCallback() override; // state snapshot and capture limit
     std::atomic<double> hostRate { 48000.0 };
     juce::CriticalSection snapshotLock;
