@@ -27,5 +27,6 @@ juce/
 *.tmp
 *.bak
 Thumbs.db
+*.mp4
 desktop.ini
 $RECYCLE.BIN/
