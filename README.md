@@ -8,7 +8,7 @@ AQOREA is a VST3 audio effect for finding and shaping one-shots in recordings. I
 [![Windows](https://img.shields.io/badge/Windows-x64-0078d4?logo=windows&logoColor=white)](#download)
 [![macOS](https://img.shields.io/badge/macOS-universal-555555?logo=apple&logoColor=white)](#download)
 [![VST3](https://img.shields.io/badge/plugin-VST3-8b5cf6)](#install)
-[![License: MIT](https://img.shields.io/badge/license-MIT-2ea44f)](LICENSE)
+[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-2ea44f)](LICENSE)
 
 ## Download
 
@@ -113,4 +113,4 @@ The application data folder is `%APPDATA%` on Windows and `~/.config` on Linux. 
 
 See [BUILD.md](BUILD.md) for build requirements and commands. Design and testing notes are in [ARCHITECTURE.md](ARCHITECTURE.md), [DSP_DESIGN.md](DSP_DESIGN.md), [UI_DESIGN.md](UI_DESIGN.md), and [TESTING.md](TESTING.md). Release history and dependency notices are in [CHANGELOG.md](CHANGELOG.md), [RELEASE_NOTES.md](RELEASE_NOTES.md), and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
-AQOREA is released under the [MIT License](LICENSE). JUCE is available under AGPLv3 or a commercial licence. Review [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) before distributing a closed-source build.
+AQOREA is licensed under the [GNU Affero General Public License v3.0](LICENSE). JUCE and bundled components have their own licence terms; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
