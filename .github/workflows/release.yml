@@ -29,13 +29,27 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ inputs.release_tag || github.ref_name }}
+          ref: ${{ github.event.repository.default_branch }}
 
       - uses: actions/download-artifact@v7
         with:
           pattern: AQOREA-*
           path: dist
           merge-multiple: true
+
+      - name: Prepare release notes
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+        run: |
+          awk -v prefix="## ${RELEASE_TAG}" '
+            index($0, prefix) == 1 { print; in_release = 1; next }
+            /^## / && in_release { exit }
+            in_release { print }
+          ' CHANGELOG.md > "$RUNNER_TEMP/release-notes.md"
+          test -s "$RUNNER_TEMP/release-notes.md" || {
+            echo "No changelog entry found for ${RELEASE_TAG}" >&2
+            exit 1
+          }
 
       - name: Checksums
         run: cd dist && sha256sum *.zip > SHA256SUMS.txt && cat SHA256SUMS.txt
@@ -44,7 +58,7 @@ jobs:
         with:
           tag_name: ${{ inputs.release_tag || github.ref_name }}
           name: AQOREA ${{ inputs.release_tag || github.ref_name }}
-          body_path: RELEASE_NOTES.md
+          body_path: ${{ runner.temp }}/release-notes.md
           files: |
             dist/*.zip
             dist/SHA256SUMS.txt

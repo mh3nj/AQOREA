@@ -142,6 +142,6 @@ The application data folder is `%APPDATA%` on Windows, `~/Library` on macOS and 
 
 ## Build and project notes
 
-See [BUILD.md](BUILD.md) for build requirements and commands. Design and testing notes are in [ARCHITECTURE.md](ARCHITECTURE.md), [DSP_DESIGN.md](DSP_DESIGN.md), [UI_DESIGN.md](UI_DESIGN.md), and [TESTING.md](TESTING.md). Release history and dependency notices are in [CHANGELOG.md](CHANGELOG.md), [RELEASE_NOTES.md](RELEASE_NOTES.md), and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+See [BUILD.md](BUILD.md) for build requirements and commands. Design and testing notes are in [ARCHITECTURE.md](ARCHITECTURE.md), [DSP_DESIGN.md](DSP_DESIGN.md), [UI_DESIGN.md](UI_DESIGN.md), and [TESTING.md](TESTING.md). Release history and dependency notices are in [CHANGELOG.md](CHANGELOG.md) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 AQOREA is licensed under the [GNU Affero General Public License v3.0](LICENSE). JUCE and bundled components have their own licence terms; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
