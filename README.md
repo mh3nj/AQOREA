@@ -30,9 +30,7 @@ Each download is a zip containing the `AQOREA.vst3` bundle. Extract the whole bu
 
 ## Demo
 
-Video demo will be added here.
-
-<!-- Paste a GitHub-hosted video URL on its own line here. GitHub renders user-attachments video URLs as an embedded player. -->
+https://github.com/user-attachments/assets/008af6bb-5b1e-4150-b688-c0c45f2b2227
 
 ## What it does
 
