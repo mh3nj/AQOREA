@@ -1,0 +1,126 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing tag to build and publish
+        required: true
+        default: v1.0.0
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            platform: linux-x86_64
+          - os: windows-2022
+            platform: windows-x64
+          - os: macos-14
+            platform: macos-universal
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build zip libasound2-dev libfreetype-dev libfontconfig1-dev \
+            libx11-dev libxext-dev libxrandr-dev libxinerama-dev libxcursor-dev \
+            libxrender-dev libxcomposite-dev xvfb
+
+      - name: Configure Linux
+        if: runner.os == 'Linux'
+        run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+      - name: Configure Windows
+        if: runner.os == 'Windows'
+        run: cmake -B build -A x64
+
+      - name: Configure macOS
+        if: runner.os == 'macOS'
+        run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
+
+      - name: Build Linux
+        if: runner.os == 'Linux'
+        run: cmake --build build
+
+      - name: Build Windows
+        if: runner.os == 'Windows'
+        run: cmake --build build --config Release
+
+      - name: Build macOS
+        if: runner.os == 'macOS'
+        run: cmake --build build
+
+      - name: Test Linux
+        if: runner.os == 'Linux'
+        run: |
+          ctest --test-dir build --output-on-failure
+          xvfb-run -a ./build/aq_plugin_tests_artefacts/Release/aq_plugin_tests
+
+      - name: Test Windows
+        if: runner.os == 'Windows'
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Test macOS
+        if: runner.os == 'macOS'
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Package Linux
+        if: runner.os == 'Linux'
+        run: |
+          cd build/AQOREA_artefacts/Release/VST3
+          zip -r "$GITHUB_WORKSPACE/AQOREA-${{ matrix.platform }}-vst3.zip" AQOREA.vst3
+
+      - name: Package Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path build/AQOREA_artefacts/Release/VST3/AQOREA.vst3 -DestinationPath AQOREA-${{ matrix.platform }}-vst3.zip
+
+      - name: Package macOS
+        if: runner.os == 'macOS'
+        run: |
+          cd build/AQOREA_artefacts/Release/VST3
+          zip -r "$GITHUB_WORKSPACE/AQOREA-${{ matrix.platform }}-vst3.zip" AQOREA.vst3
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AQOREA-${{ matrix.platform }}
+          path: AQOREA-${{ matrix.platform }}-vst3.zip
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: AQOREA-*
+          path: dist
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
+          name: AQOREA ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
+          body_path: RELEASE_NOTES.md
+          files: dist/*.zip
+          fail_on_unmatched_files: true

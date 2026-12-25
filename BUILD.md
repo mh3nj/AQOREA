@@ -3,7 +3,7 @@
 ## Requirements
 
 - CMake 3.22 or newer
-- A C++17 compiler: GCC 13 (tested), or Visual Studio 2022 (not yet tested)
+- A C++17 compiler: GCC 13, Visual Studio 2022, or Xcode 15 or newer
 - JUCE 8.0.10, downloaded by CMake or supplied with `-DJUCE_DIR=/path/to/JUCE`
 
 On Ubuntu:
@@ -28,9 +28,21 @@ cmake -B build -A x64
 cmake --build build --config Release
 ```
 
+## macOS
+
+With Xcode command line tools and Ninja installed:
+
+```sh
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
+cmake --build build
+```
+
+The architecture option creates a universal binary for Apple silicon and Intel Macs. To build for only one architecture, set it to `arm64` or `x86_64`.
+
 The plugin is written to `build/AQOREA_artefacts/Release/VST3/AQOREA.vst3`.
 
-The Windows build has not been run. JUCE 8 does not support MinGW, so it could not be cross-compiled on the Linux development machine. `.github/workflows/build.yml` builds it on a GitHub runner if you push the project to GitHub.
+The release workflow builds and packages Linux, Windows, and macOS versions on their respective GitHub-hosted runners. JUCE 8 does not support MinGW, so Windows builds require Visual Studio.
 
 ## Tests
 

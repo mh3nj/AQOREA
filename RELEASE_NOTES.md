@@ -1,27 +1,23 @@
-# AQOREA v1.0.0
+# AQOREA 1.0.0
 
-AQOREA is a VST3 effect that turns recordings into one-shots without altering the audio.
+AQOREA is a VST3 effect for finding one-shots in recordings and exporting exact copies of their source audio.
 
-This is the v1.0.0 release. It is released under the MIT license and includes a Windows x64 VST3 build.
+This release includes VST3 packages for Linux x86_64, Windows x64, and universal macOS (Apple silicon and Intel), along with the source code. Linux packages require glibc 2.35 or newer.
 
-## What you can do
+## Features
 
-- Import a file or capture from your DAW track.
-- Extract sounds in Transient, Musical or Texture mode.
-- Fix boundaries, add or remove regions, rename and undo.
-- Export WAV files at the source sample rate and bit depth, or drag them out.
+- Import audio or capture it from a DAW track.
+- Detect regions in Transient, Musical, or Texture mode.
+- Adjust boundaries, add or remove regions, rename them, and undo changes.
+- Export WAV files at the source sample rate and bit depth, or drag them out of the plugin.
 - Trigger one-shots over MIDI without changing their pitch.
-- Choose from six themes built on the AQOREA colours.
+- Choose from six themes.
 
-## Download contents
+## Known limitations
 
-A Linux x86_64 VST3 (glibc 2.38 or newer), a Windows x64 VST3, and the source code.
+- Quiet hits under loud sustained sounds can be missed, and hits closer than about 40 ms may be merged. Add or adjust markers when needed.
+- Detection confidence is an estimate. Review uncertain regions.
+- Drag-out support depends on the host. Use Export if a drop is refused.
+- Projects refer to source and capture files by path, so keep those files available.
 
-## Known issues
-
-- Quiet sounds under loud ones can be missed, and hits closer than about 40 ms are merged. Add markers by hand in these cases.
-- Confidence scores are estimates. Check anything marked with a question mark.
-- Drag-out depends on the host. Use Export if a drop is refused.
-- Projects refer to source and capture files by path, so keep those files.
-
-The full list is in [README.md](README.md#limitations).
+See [README.md](README.md#limitations) for the full list of limitations and [BUILD.md](BUILD.md) to build from source.
