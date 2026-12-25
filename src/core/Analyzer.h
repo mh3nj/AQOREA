@@ -4,11 +4,21 @@
 
 namespace aq
 {
-enum class Mode { Transient = 0, Musical = 1, Texture = 2 };
+// Values are stored in projects: add new ones at the end only.
+enum class Mode { Transient = 0, Musical = 1, Texture = 2, Auto = 3 };
+
+// What happens to a sound that is still audible when the next event starts.
+enum class TailPolicy
+{
+    Full = 0,      // keep it; the one-shot overlaps the next event
+    NextEvent = 1  // end the one-shot at the next event
+};
 
 struct Settings
 {
     Mode mode = Mode::Transient;
+    TailPolicy tail = TailPolicy::Full;
+    float maxTailMs = 5000.0f;    // limit for a full tail that runs into later events
     float sensitivity = 0.5f;     // 0..1, higher finds more events
     float minSpacingMs = 0.0f;    // 0 = mode default
     float thresholdWindowMs = 200.0f;
@@ -33,10 +43,12 @@ struct Analysis
     float noiseFloorDb = -120.0f, peakDb = -120.0f;
     double elapsedMs = 0.0;
     bool cancelled = false;
+    Mode character = Mode::Transient; // Auto only: the kind of material it found
 };
 
 // Deterministic: the same audio and settings always give the same result.
-Analysis analyze (const Audio&, const Settings&, const std::atomic<bool>* cancel = nullptr);
+Analysis analyze (const Audio&, const Settings&, const std::atomic<bool>* cancel = nullptr,
+                  std::atomic<float>* progress = nullptr);
 
 // Peak and noise floor in dBFS, from 10 ms blocks.
 void measureLevels (const Audio&, const Settings&, float& peakDb, float& noiseFloorDb);
@@ -44,6 +56,12 @@ void measureLevels (const Audio&, const Settings&, float& peakDb, float& noiseFl
 // Tail estimate for a region that starts at onset and may not pass limit.
 void findEnd (const Audio&, const Settings&, float noiseFloorDb, float peakDb,
               Index onset, Index limit, Index& body, Index& end, bool& cutByNext);
+
+// End of a one-shot whose attack is at onset, when the next event starts at next
+// (the file length if there is none). Applies the tail policy. Never returns an
+// earlier end than findEnd with next as its limit.
+void findTail (const Audio&, const Settings&, float noiseFloorDb, float peakDb,
+               Index onset, Index next, Index& body, Index& end, bool& cutByNext);
 
 // YIN pitch estimate. Returns 0 when the material is not clearly periodic.
 float detectPitchHz (const Audio&, Index start, Index end);

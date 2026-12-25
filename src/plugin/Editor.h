@@ -37,6 +37,7 @@ private:
     void chooseFile();
     void confirmReplace (std::function<void()>); // asks first if there is work to lose
     void exportMenu();
+    void locateSource();
     void chooseFolder (std::function<void (juce::File)>);
     void button (juce::TextButton&, const juce::String& text, const juce::String& tip, std::function<void()>);
     void showInfo();
@@ -48,8 +49,8 @@ private:
     std::unique_ptr<juce::Drawable> mark, wordmark;
 
     juce::TextButton simple, advanced, undo, redo, info;
-    juce::ComboBox theme;
-    juce::TextButton import, capture, clear, transient, musical, texture, extract, exportButton;
+    juce::ComboBox theme, tails;
+    juce::TextButton import, capture, clear, automatic, transient, musical, texture, extract, exportButton, locate;
     juce::TextButton play, loop, original, context, stop, verify, fit;
     std::unique_ptr<DragHandle> drag;
     juce::Label name, details, status, captureTime;
@@ -59,7 +60,9 @@ private:
     std::unique_ptr<Inspector> inspector;
     std::unique_ptr<juce::FileChooser> chooser;
     juce::Rectangle<int> previewArea, listArea;
+    juce::Rectangle<int> progressArea;
     int shownTheme = -1;
+    float shownProgress = -1;
     bool laidOutAdvanced = false;
 };
 }

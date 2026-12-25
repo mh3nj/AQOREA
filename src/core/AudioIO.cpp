@@ -1,9 +1,23 @@
 #include "AudioIO.h"
 #include "Analyzer.h"
+#include <cstring>
 
 namespace aq
 {
-std::shared_ptr<Audio> decodeFile (const juce::File& file, juce::String& error)
+std::uint64_t contentHash (const Audio& a)
+{
+    std::uint64_t h = 1469598103934665603ull;
+    for (auto& c : a.ch)
+        for (float v : c)
+        {
+            std::uint32_t bits; std::memcpy (&bits, &v, 4);
+            h = (h ^ bits) * 1099511628211ull;
+        }
+    return h;
+}
+
+std::shared_ptr<Audio> decodeFile (const juce::File& file, juce::String& error, const std::atomic<bool>* cancel,
+                                   std::atomic<float>* progress)
 {
     juce::AudioFormatManager fm;
     fm.registerBasicFormats(); // WAV, AIFF, FLAC, OGG, MP3
@@ -38,6 +52,8 @@ std::shared_ptr<Audio> decodeFile (const juce::File& file, juce::String& error)
 
         for (Index pos = 0; pos < n; pos += chunk)
         {
+            if (cancel != nullptr && cancel->load()) { error.clear(); return {}; }
+            if (progress != nullptr) progress->store ((float) pos / (float) n);
             const int count = (int) std::min<Index> (chunk, n - pos);
             if (! r->read (ptr.data(), ch, pos, count, false)) { error = "Read error: " + file.getFileName(); return {}; }
             for (int c = 0; c < ch; ++c)

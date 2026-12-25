@@ -33,17 +33,36 @@ Editor::Editor (Processor& p) : juce::AudioProcessorEditor (p), proc (p), sessio
     });
     button (clear, "Clear", "Remove the source and its one-shots from this session. Files on disk stay.", [this] { confirmReplace ([this] { session.clearSource(); }); });
 
-    juce::TextButton* modes[] = { &transient, &musical, &texture };
-    const char* titles[] = { "Transient", "Musical", "Texture" };
-    const char* tips[] = { "Drums, percussion, plucks, short effects.", "Piano, guitar, bass, synth notes.", "Pads, vocals, ambience. Check the regions by hand." };
-    for (int i = 0; i < 3; ++i)
+    juce::TextButton* modes[] = { &automatic, &transient, &musical, &texture };
+    const char* titles[] = { "Auto", "Transient", "Musical", "Texture" };
+    const char* tips[] = { "Watches several frequency bands and picks events or texture. Start here.",
+                           "Drums, percussion, plucks, short effects.", "Piano, guitar, bass, synth notes.",
+                           "Pads, vocals, ambience. Check the regions by hand." };
+    const Mode values[] = { Mode::Auto, Mode::Transient, Mode::Musical, Mode::Texture };
+    for (int i = 0; i < 4; ++i)
     {
-        button (*modes[i], titles[i], tips[i], [this, i] { session.settings.mode = (Mode) i; refresh(); });
-        modes[i]->setConnectedEdges ((i > 0 ? juce::Button::ConnectedOnLeft : 0) | (i < 2 ? juce::Button::ConnectedOnRight : 0));
+        button (*modes[i], titles[i], tips[i], [this, m = values[i]] { session.settings.mode = m; refresh(); });
+        modes[i]->setConnectedEdges ((i > 0 ? juce::Button::ConnectedOnLeft : 0) | (i < 3 ? juce::Button::ConnectedOnRight : 0));
     }
 
-    button (extract, "Extract", "Find one-shots. Regions you edited by hand are kept.", [this] { session.extract(); });
-    button (exportButton, "Export", "Save WAV files (E).", [this] { exportMenu(); });
+    tails.addItem ("Full tails", 1);
+    tails.addItem ("Cut at next", 2);
+    tails.setTooltip ("Full tails keeps each sound until it fades, even over the next one. Cut at next ends it where the next event starts. Ends you set by hand never move.");
+    tails.setTitle ("Tail policy");
+    tails.onChange = [this] { session.setTailPolicy ((TailPolicy) (tails.getSelectedId() - 1)); };
+    addAndMakeVisible (tails);
+
+    button (extract, "Extract", "Find one-shots (Enter). Regions you edited by hand are kept. Esc cancels.", [this]
+    {
+        if (session.analyzing || session.loading) session.cancelLoadOrAnalysis();
+        else session.extract();
+    });
+    button (exportButton, "Export", "Save WAV files (E).", [this]
+    {
+        if (session.exporting) session.cancelExport();
+        else exportMenu();
+    });
+    button (locate, "Locate file", "Point the project at its source audio. Your one-shots are kept.", [this] { locateSource(); });
     button (play, "Play", "Play the selected one-shots (Space).", [this] { session.playSelected (loop.getToggleState()); });
     button (loop, "Loop", "Loop the next Play.", [] {});
     loop.setClickingTogglesState (true);
@@ -52,8 +71,7 @@ Editor::Editor (Processor& p) : juce::AudioProcessorEditor (p), proc (p), sessio
     button (stop, "Stop", "Stop playback.", [this] { session.stop(); });
     button (verify, "Verify copy", "Export the selection to a temporary file and compare it sample by sample with the source.", [this]
     {
-        const auto m = session.verifySelected();
-        session.setStatus (m, ! m.startsWith ("Verified"));
+        session.verifySelectedAsync();
     });
     button (fit, "Fit", "Show the whole recording (F). Scroll to zoom, Shift+scroll to move.", [this] { wave.fit(); });
 
@@ -72,6 +90,7 @@ Editor::Editor (Processor& p) : juce::AudioProcessorEditor (p), proc (p), sessio
 
     for (auto* c : std::initializer_list<juce::Component*> { &wave, list.get(), inspector.get(), drag.get(), &name, &details, &status, &captureTime })
         addAndMakeVisible (c);
+    locate.toFront (false); // sits over the waveform
 
     if (auto x = juce::parseXML (juce::String::createStringFromData (BinaryData::mark_svg, BinaryData::mark_svgSize)))
         mark = juce::Drawable::createFromSVG (*x);
@@ -135,6 +154,12 @@ void Editor::refresh()
 
     simple.setToggleState (! session.advanced, juce::dontSendNotification);
     advanced.setToggleState (session.advanced, juce::dontSendNotification);
+    const auto mode = session.settings.mode;
+    automatic.setToggleState (mode == Mode::Auto, juce::dontSendNotification);
+    // Simple shows Auto alone, unless the project uses a manual mode.
+    for (auto* b : { &transient, &musical, &texture }) b->setVisible (session.advanced || mode != Mode::Auto);
+    tails.setSelectedId ((int) session.settings.tail + 1, juce::dontSendNotification);
+    tails.setVisible (! recording);
     transient.setToggleState (session.settings.mode == Mode::Transient, juce::dontSendNotification);
     musical.setToggleState (session.settings.mode == Mode::Musical, juce::dontSendNotification);
     texture.setToggleState (session.settings.mode == Mode::Texture, juce::dontSendNotification);
@@ -144,11 +169,14 @@ void Editor::refresh()
     capture.setToggleState (recording, juce::dontSendNotification);
     captureTime.setVisible (recording);
     clear.setEnabled (has || ! session.regions.empty());
-    extract.setEnabled (has && ! session.analyzing && ! session.loading && ! recording);
-    extract.setButtonText (session.analyzing ? "Analysing ..." : "Extract");
+    const bool working = session.analyzing || (session.loading && ! session.savingCapture);
+    extract.setEnabled (working || (has && ! session.loading && ! recording));
+    extract.setButtonText (working ? "Cancel" : "Extract");
     extract.setColour (juce::TextButton::buttonColourId, rgb (look.p.accent));
     extract.setColour (juce::TextButton::textColourOffId, rgb (look.p.onAccent));
-    exportButton.setEnabled (has && ! session.exporting);
+    exportButton.setEnabled (has && (! session.exporting || session.exportCancellable()));
+    exportButton.setButtonText (session.exportCancellable() ? "Cancel" : "Export");
+    locate.setVisible (session.sourceMissing && ! session.loading && ! recording);
     for (auto* b : { &play, &context, &verify }) b->setEnabled (sel);
     original.setEnabled (has);
     drag->setEnabled (sel);
@@ -170,15 +198,21 @@ void Editor::refresh()
         d << "\n";
         if (r->manual) d << "Set by hand";
         else d << "Confidence " << juce::roundToInt (r->confidence * 100) << "%" << (r->confidence < 0.6f ? ", check the edges" : "");
-        if (r->cutByNext) d << "\nOverlaps the next event";
+        if (r->cutByNext)
+        {
+            Index next = session.source->length();
+            for (auto& g : session.regions) if (g.start > r->start) next = std::min (next, g.start);
+            d << (r->end > next ? "\nTail overlaps the next event" : "\nStill sounding where it ends");
+        }
     }
     details.setText (d, juce::dontSendNotification);
     details.setColour (juce::Label::textColourId, rgb (look.p.muted));
     details.setFont (look.font (12.5f));
 
     juce::String s = session.status;
-    if (has && session.source->channels() > proc.getTotalNumOutputChannels() && session.source->channels() > 1)
-        s << "  Preview plays channels 1-" << proc.getTotalNumOutputChannels() << " of " << session.source->channels() << "; export keeps all.";
+    const int outs = proc.getTotalNumOutputChannels(), ins = has ? session.source->channels() : 0;
+    if (ins > 1 && outs == 1) s << "  Preview mixes channels 1 and 2 to mono; export keeps all " << ins << ".";
+    else if (ins > outs && outs > 1) s << "  Preview plays channels 1-" << outs << " of " << ins << "; export keeps all.";
     status.setText (s, juce::dontSendNotification);
     status.setTooltip (s);
     status.setFont (look.font (12.5f));
@@ -203,6 +237,13 @@ void Editor::paint (juce::Graphics& g)
     g.drawHorizontalLine (55, 0.0f, (float) getWidth());
     g.setColour (rgb (p.surface));
     g.fillRect (previewArea);
+    if (session.busy())
+    {
+        g.setColour (rgb (p.line));
+        g.fillRect (progressArea);
+        g.setColour (rgb (p.accent));
+        g.fillRect (progressArea.withWidth (juce::roundToInt ((float) progressArea.getWidth() * juce::jlimit (0.02f, 1.0f, session.progress()))));
+    }
     if (proc.recorder.isRecording())
     {
         g.setColour (rgb (p.accent));
@@ -231,20 +272,25 @@ void Editor::resized()
     auto tools = r.removeFromTop (52).reduced (16, 10);
     import.setBounds (tools.removeFromLeft (76)); tools.removeFromLeft (8);
     capture.setBounds (tools.removeFromLeft (108)); tools.removeFromLeft (8);
-    clear.setBounds (tools.removeFromLeft (64)); tools.removeFromLeft (20);
-    captureTime.setBounds (tools.removeFromLeft (64));
-    exportButton.setBounds (tools.removeFromRight (90)); tools.removeFromRight (8);
-    extract.setBounds (tools.removeFromRight (120)); tools.removeFromRight (20);
-    fit.setBounds (tools.removeFromRight (44)); tools.removeFromRight (12);
-    texture.setBounds (tools.removeFromRight (80));
-    musical.setBounds (tools.removeFromRight (80));
-    transient.setBounds (tools.removeFromRight (84));
+    clear.setBounds (tools.removeFromLeft (64)); tools.removeFromLeft (14);
+    captureTime.setBounds (tools.withWidth (64));
+    exportButton.setBounds (tools.removeFromRight (84)); tools.removeFromRight (8);
+    extract.setBounds (tools.removeFromRight (104)); tools.removeFromRight (14);
+    fit.setBounds (tools.removeFromRight (40)); tools.removeFromRight (10);
+    texture.setBounds (tools.removeFromRight (70));
+    musical.setBounds (tools.removeFromRight (72));
+    transient.setBounds (tools.removeFromRight (80));
+    automatic.setBounds (tools.removeFromRight (54));
+    tools.removeFromRight (10);
+    tails.setBounds (tools.removeFromRight (juce::jmin (132, tools.getWidth())));
 
     status.setBounds (r.removeFromBottom (28).reduced (12, 2));
     if (session.advanced) { inspector->setBounds (r.removeFromRight (312).withTrimmedLeft (1)); }
 
     auto bottom = r.removeFromBottom (juce::jlimit (228, 340, getHeight() * 36 / 100));
     wave.setBounds (r.reduced (16, 0));
+    progressArea = wave.getBounds().withHeight (3);
+    locate.setBounds (wave.getBounds().withSizeKeepingCentre (140, 30).translated (0, 48));
     bottom.reduce (16, 0);
     bottom.removeFromTop (10);
     previewArea = bottom.removeFromRight (session.advanced && getWidth() < 1080 ? 262 : 290);
@@ -271,6 +317,8 @@ void Editor::resized()
 void Editor::timerCallback()
 {
     wave.tick();
+    const float now = session.busy() ? session.progress() : -1.0f;
+    if (std::abs (now - shownProgress) > 0.001f) { shownProgress = now; repaint (progressArea); }
     if (proc.recorder.isRecording())
     {
         const int s = (int) proc.recorder.seconds();
@@ -310,6 +358,13 @@ void Editor::chooseFolder (std::function<void (juce::File)> then)
     chooser = std::make_unique<juce::FileChooser> ("Export to folder", session.exportFolder);
     chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories,
                           [then] (const juce::FileChooser& c) { if (c.getResult() != juce::File()) then (c.getResult()); });
+}
+
+void Editor::locateSource()
+{
+    chooser = std::make_unique<juce::FileChooser> ("Locate " + session.missingSourceName(), juce::File(), "*.wav;*.aif;*.aiff;*.flac;*.mp3;*.ogg");
+    chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+                          [this] (const juce::FileChooser& c) { if (c.getResult().existsAsFile()) session.relink (c.getResult()); });
 }
 
 void Editor::exportMenu()
@@ -355,7 +410,8 @@ void Editor::filesDropped (const juce::StringArray& files, int, int)
     for (auto& f : files)
         if (juce::File (f).hasFileExtension ("wav;aif;aiff;flac;mp3;ogg") && ! juce::File (f).isAChildOf (Session::dataFolder().getChildFile ("Dragged")))
         {
-            confirmReplace ([this, file = juce::File (f)] { session.loadFile (file); });
+            if (session.sourceMissing && juce::File (f).getFileName() == session.missingSourceName()) session.relink (juce::File (f));
+            else confirmReplace ([this, file = juce::File (f)] { session.loadFile (file); });
             if (files.size() > 1) session.setStatus ("One source at a time. Using " + juce::File (f).getFileName() + ".");
             return;
         }
@@ -377,6 +433,13 @@ bool Editor::keyPressed (const juce::KeyPress& k)
         if (session.player.playhead() >= 0) session.stop();
         else if (! session.selection.empty()) session.playSelected (loop.getToggleState());
         else session.playSource();
+        return true;
+    }
+    if (k == juce::KeyPress::escapeKey && session.busy()) { session.cancelTask(); return true; }
+    if (k == juce::KeyPress::returnKey && session.source != nullptr && ! session.busy()) { session.extract(); return true; }
+    if (k.getModifiers().isAltDown() && (k.getKeyCode() == juce::KeyPress::leftKey || k.getKeyCode() == juce::KeyPress::rightKey))
+    {
+        session.nudgeSelected (k.getModifiers().isShiftDown(), k.getKeyCode() == juce::KeyPress::leftKey ? -1.0 : 1.0);
         return true;
     }
     if (cmd && c == 'z') { if (k.getModifiers().isShiftDown()) session.redo(); else session.undo(); return true; }

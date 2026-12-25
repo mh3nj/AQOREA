@@ -6,13 +6,14 @@
 
 namespace aq
 {
-enum class WavFormat { Int16, Int24, Int32, Float32 };
+// Values are stored in projects: add new ones at the end only.
+enum class WavFormat { Int16 = 0, Int24 = 1, Int32 = 2, Float32 = 3, UInt8 = 4 };
 
 inline WavFormat matchSource (SampleKind k)
 {
     switch (k)
     {
-        case SampleKind::Int8:
+        case SampleKind::Int8:  return WavFormat::UInt8;
         case SampleKind::Int16: return WavFormat::Int16;
         case SampleKind::Int24: return WavFormat::Int24;
         case SampleKind::Int32: return WavFormat::Int32;
@@ -33,7 +34,7 @@ inline std::vector<std::uint8_t> encodeWav (const Audio& a, WavFormat fmt, Index
     start = std::clamp<Index> (start, 0, a.length());
     end = std::clamp<Index> (end, start, a.length());
     const int ch = a.channels();
-    const int bytes = fmt == WavFormat::Int16 ? 2 : fmt == WavFormat::Int24 ? 3 : 4;
+    const int bytes = fmt == WavFormat::UInt8 ? 1 : fmt == WavFormat::Int16 ? 2 : fmt == WavFormat::Int24 ? 3 : 4;
     const bool isFloat = fmt == WavFormat::Float32;
     const bool extensible = ch > 2;
     const std::uint64_t dataSize = (std::uint64_t) (end - start) * (std::uint64_t) ch * (std::uint64_t) bytes;
@@ -75,6 +76,7 @@ inline std::vector<std::uint8_t> encodeWav (const Audio& a, WavFormat fmt, Index
         {
             const float v = a.ch[(size_t) c][(size_t) i];
             if (isFloat) { std::uint32_t bits; std::memcpy (&bits, &v, 4); u32 (bits); }
+            else if (fmt == WavFormat::UInt8) out.push_back ((std::uint8_t) (quantize (v, 128.0) + 128)); // 8-bit WAV is unsigned
             else if (fmt == WavFormat::Int16) u16 ((std::uint32_t) quantize (v, 32768.0) & 0xffff);
             else if (fmt == WavFormat::Int24)
             {

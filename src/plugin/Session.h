@@ -7,6 +7,8 @@
 #include "Player.h"
 #include <juce_data_structures/juce_data_structures.h>
 #include <juce_events/juce_events.h>
+#include <atomic>
+#include <cstdint>
 #include <set>
 
 namespace aq
@@ -16,6 +18,16 @@ class Session : public juce::ChangeBroadcaster
 public:
     Session();
     ~Session() override;
+
+    // What a finished load or capture hands back to the message thread.
+    struct Loaded
+    {
+        std::shared_ptr<Audio> audio;
+        std::shared_ptr<Peaks> peaks;
+        float peakDb = -120.0f, floorDb = -120.0f;
+        std::uint64_t hash = 0;
+        juce::String error;
+    };
 
     Player player;
     Settings settings;
@@ -33,6 +45,9 @@ public:
     juce::String status;
     bool statusIsError = false;
     bool loading = false, analyzing = false, exporting = false;
+    bool sourceMissing = false;  // the project's source could not be opened
+    bool savingCapture = false;
+    bool exportingRegions = false; // one-shot export, which can be cancelled
 
     // Preferences stored with the project.
     bool advanced = false;
@@ -49,7 +64,25 @@ public:
     void adoptAudio (std::shared_ptr<Audio>, const juce::File&);
     void clearSource();
     void extract();
-    void cancelAnalysis() { cancelFlag->store (true); }
+
+    // Stops loading, analysis or export. A capture being saved is never cancelled.
+    void cancelTask();         // everything that can be cancelled (Esc)
+    void cancelLoadOrAnalysis();
+    void cancelExport();
+    bool exportCancellable() const { return exporting && exportingRegions; }
+    bool busy() const { return loading || analyzing || exporting; }
+    float progress() const { return progressValue->load(); }
+
+    // Saves a take to disk and, when adopt is set, makes it the source.
+    void storeCapture (std::shared_ptr<Audio>, bool adopt, Index lost, bool synchronous);
+
+    // Project portability.
+    juce::String missingSourceName() const;
+    void relink (const juce::File&);          // accepts only the same audio
+    void copySourceTo (const juce::File& folder); // the project then uses the copy
+    static juce::int64 storageBytes();
+
+    void setTailPolicy (TailPolicy);
 
     // True when a region carries something the user did: edits, a name or a MIDI note.
     static bool isUsers (const Region& r)
@@ -86,6 +119,8 @@ public:
     void playInContext();
     void stop() { player.stop(); }
     juce::String verifySelected();
+    void verifySelectedAsync();
+    void nudgeSelected (bool start, double milliseconds);
 
     // selectedOnly: false exports every one-shot.
     void exportRegions (const juce::File& folder, bool selectedOnly);
@@ -103,15 +138,24 @@ private:
     Region manualRegion (Index start, Index end);
     juce::String nextName() const;
     void loadRestored();
+    void startLoad (const juce::File&, std::function<void (Loaded)>);
+    std::shared_ptr<std::atomic<bool>> newJob();
+    void install (const Loaded&, const juce::File&);
+    static Loaded prepare (std::shared_ptr<Audio>);
 
     Index savedLength = 0;
     double savedRate = 0;
+    int savedChannels = 0;
+    std::uint64_t sourceHash = 0;
+    juce::String savedPath; // kept when the path cannot be used on this system
 
     double hostRate = 48000;
     std::uint32_t nextId = 1;
     int generation = 0;
     std::vector<std::vector<Region>> undoStack, redoStack;
     std::shared_ptr<std::atomic<bool>> cancelFlag = std::make_shared<std::atomic<bool>> (false);
+    std::shared_ptr<std::atomic<float>> progressValue = std::make_shared<std::atomic<float>> (0.0f);
+    std::shared_ptr<std::atomic<bool>> exportCancel = std::make_shared<std::atomic<bool>> (false);
     std::shared_ptr<bool> alive = std::make_shared<bool> (true);
     juce::ThreadPool pool { juce::ThreadPool::Options{}.withNumberOfThreads (1) };
 

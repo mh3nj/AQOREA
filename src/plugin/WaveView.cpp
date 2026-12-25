@@ -122,6 +122,16 @@ void WaveView::drawWave (juce::Graphics& g)
         g.fillRect (juce::Rectangle<float> (x0, (float) kRuler, std::max (1.0f, x1 - x0), (float) (h - kRuler)));
     }
 
+    // One thin bar per one-shot, on two rows, so overlapping tails can be seen.
+    for (size_t i = 0; i < session.regions.size(); ++i)
+    {
+        const auto& r = session.regions[i];
+        if (r.end < visibleFrom || r.start > visibleTo) continue;
+        g.setColour (session.selection.count (r.id) != 0 ? rgb (p.accent) : rgb (p.muted).withAlpha (0.7f));
+        const float x0 = (float) xOf (r.start);
+        g.fillRect (juce::Rectangle<float> (x0, (float) kRuler + (i % 2 ? 3.0f : 0.0f), std::max (2.0f, (float) xOf (r.end) - x0 - 1.0f), 2.0f));
+    }
+
     // Channels
     const int lanes = std::min (8, a.channels());
     const float laneH = (float) (h - kRuler) / (float) lanes;

@@ -1,23 +1,26 @@
-# AQOREA 1.0.0
+# AQOREA 1.1.0
 
-AQOREA is a VST3 effect for finding one-shots in recordings and exporting exact copies of their source audio.
+AQOREA is a VST3 effect for finding one-shots in recordings and exporting exact copies of their source audio. This release includes packages for Linux x86_64, Windows x64 and universal macOS, with SHA-256 sums.
 
-This release includes VST3 packages for Linux x86_64, Windows x64, and universal macOS (Apple silicon and Intel), along with the source code. Linux packages require glibc 2.35 or newer.
+## New
 
-## Features
+- **Auto detection** is the default. It finds quiet hits over loud sounds and closely spaced hits that the earlier modes missed.
+- **Full tails** are kept, including where they overlap the next event. Choose **Cut at next** for the earlier behaviour.
+- Loading, analysis and export show progress and can be cancelled.
+- **Locate file** and **Copy source to folder** help when projects move.
 
-- Import audio or capture it from a DAW track.
-- Detect regions in Transient, Musical, or Texture mode.
-- Adjust boundaries, add or remove regions, rename them, and undo changes.
-- Export WAV files at the source sample rate and bit depth, or drag them out of the plugin.
-- Trigger one-shots over MIDI without changing their pitch.
-- Choose from six themes.
+## Fixed
+
+Cut tails, a lost one-shot list when a project moved between operating systems, unreported capture gaps, left-only mono preview, and 8-bit sources exporting as 16-bit.
+
+## Existing projects
+
+One-shots saved by 1.0.0 are unchanged and those projects keep their detection mode and cut tails. A project saved by 1.1.0 should not be reopened in 1.0.0 if it uses Auto or 8-bit export.
 
 ## Known limitations
 
-- Quiet hits under loud sustained sounds can be missed, and hits closer than about 40 ms may be merged. Add or adjust markers when needed.
-- Detection confidence is an estimate. Review uncertain regions.
+- Accuracy is measured on synthetic material only.
+- Full tails contain whatever else plays during them.
 - Drag-out support depends on the host. Use Export if a drop is refused.
-- Projects refer to source and capture files by path, so keep those files available.
 
-See [README.md](README.md#limitations) for the full list of limitations and [BUILD.md](BUILD.md) to build from source.
+See [README.md](README.md#limitations) for the full list and [BUILD.md](BUILD.md) to build from source.
