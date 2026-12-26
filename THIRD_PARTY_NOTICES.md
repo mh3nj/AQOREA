@@ -10,9 +10,11 @@ This is a summary, not legal advice. Read each licence before distributing.
 | pluginval 1.0.4 | Validation in CI only, not distributed | GPLv3 |
 | Inter | Interface font | SIL Open Font License 1.1, see `assets/Inter-LICENSE.txt` |
 
-## Distribution
+## Distribution basis
 
-- **Closed source:** you need a commercial JUCE licence, and for this SDK version, Steinberg's proprietary VST3 licence.
-- **Open source:** release under AGPLv3.
-- Newer VST3 SDK releases (3.8) are published under the MIT licence. Moving to them depends on the JUCE version you use.
+- AQOREA is distributed under AGPLv3. These builds use JUCE under its AGPLv3 option and the bundled VST3 SDK under its GPLv3 option.
+- This project does not claim the commercial JUCE or proprietary Steinberg VST3 licences for these builds.
+- The JUCE version and pinned source revision are recorded in `CMakeLists.txt`. Newer VST3 SDK releases (3.8) use the MIT licence, but this project has not moved to them.
 - "VST" is a trademark of Steinberg. Follow their usage guidelines if you use the logo.
+
+This is a summary of the project's intended licensing basis, not legal advice. Review the upstream licence texts and distribution requirements before redistributing AQOREA or its dependencies.
