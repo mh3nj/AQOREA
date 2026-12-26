@@ -30,7 +30,8 @@ Each download is a zip containing the `AQOREA.vst3` bundle. Extract the whole bu
 
 ## Demo
 
-https://github.com/user-attachments/assets/008af6bb-5b1e-4150-b688-c0c45f2b2227
+[demo.webm](https://github.com/user-attachments/assets/f4d7f36e-69a9-4958-b825-8b484325c09e)
+
 
 ## What it does
 
